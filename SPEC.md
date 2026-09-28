@@ -25,8 +25,8 @@ document are to be interpreted as described in RFC 2119.
 
 ### 1.1 Goals
 
-1. Store gob-encodable values under caller-chosen string keys, read them back
-   typed, through the `kv.Database` API only.
+1. Store gob-encodable values of a **registered type** (§3.2) under caller-chosen
+   string keys, read them back typed, through the `kv.Database` API only.
 2. Maintain **secondary indexes** for caller-designated struct fields
    automatically on every `Set` and `Delete` — **global** (ordered across all
    objects of a type) and **account-scoped** (ordered within each value of a
@@ -53,7 +53,7 @@ document are to be interpreted as described in RFC 2119.
 3. **Pagination.** Deferred to a future revision (§12); v1 exposes streaming
    iterators only.
 4. **Migration orchestration.** v1 provides index-change *detection* (§7.7) and a
-   per-type `Reindex` (with a whole-store `ReindexAll`, §7.8); build-state gating,
+   per-type `Reindex` (§7.8); build-state gating,
    resumable/chunked backfills, and staged rollouts are future work (§12).
 5. **Value-schema validation or migration.** A value is an opaque gob blob; the
    caller owns its type's evolution.
@@ -65,11 +65,22 @@ document are to be interpreted as described in RFC 2119.
 - **Object** — a gob-encodable value of a caller type `T`.
 - **Key** — the caller-assigned string under which an object is stored. It
   **MUST** be non-empty and contain no NUL byte.
-- **Type id** — `T`'s fully-qualified Go type name (`PkgPath` + `.` + `Name`); it
-  namespaces all of `T`'s records so distinct types never collide. In keys it
-  appears as the encoded, `/`-free, reversible form `<tid>` (§9.2).
-- **Indexed field** — an exported struct field registered with `WithIndexField`
-  or `WithScopedIndexField`.
+- **Type id** — a **caller-assigned, stable** string (`<tid>`) that namespaces all
+  of a registered type's records so distinct types never collide (§9). It is
+  chosen with `WithType` and is deliberately **independent of Go identifiers** —
+  the package path and type name never appear in keys — so renaming the type or
+  moving its package does not change the stored layout. Every stored type **MUST**
+  be registered with `WithType` (§3.2), and the id **MUST** be non-empty and
+  key-safe (§9).
+- **Index id** — a **caller-assigned, stable** string (`<ix>`) that identifies one
+  index within its type (§9). It is chosen with `WithIndexField`/
+  `WithScopedIndexField`, is independent of the Go field name, and **MUST** be
+  key-safe and unique within the type.
+- **Indexed field** — an exported struct field named (by its Go name) in
+  `WithIndexField` or `WithScopedIndexField` as the *source* of an index's value.
+  The Go field name resolves by reflection to extract the value, and is also how a
+  scan **addresses** the index (§7.5, §7.6); it does not appear in keys, so
+  renaming the field does not change the layout (§7.7, §9).
 - **Global index** — ordered by one field across all objects of a type.
 - **Scoped index** — ordered by one field *within* each value of a leading scope
   field (per-tenant listings).
@@ -100,6 +111,14 @@ Records are namespaced by `<tid>`, so one Store MAY hold several types and the
 `Get`, and the scan functions are therefore generic over `T`, and `Delete` is
 generic over `T` as well (it must know which type's records to remove, §7.4).
 
+Every type stored through `Set`/`Get`/`Delete` **MUST** be registered with
+`WithType`, which assigns its stable `<tid>`; a data-plane call naming an
+unregistered type fails with `ErrUnregisteredType` (§7.2). A type registered with
+`WithType` but no index fields is fully storable — it gets a primary and an empty
+manifest, no index entries. Requiring registration keeps every type's on-disk
+namespace a deliberate, rename-stable id rather than one derived from Go
+identifiers.
+
 ### 3.3 Global vs scoped indexes
 
 A **global** index (staff-wide listings) orders by one field across all objects
@@ -120,15 +139,16 @@ trailing `/` is ignored), in five type-namespaced classes:
 | Class | Key | Value (gob) | Purpose |
 |-------|-----|-------------|---------|
 | primary | `<ks>/o/<tid>/<key>` | `T` | the object — enumerable per type (§7.8) |
-| global index | `<ks>/x/<tid>/<field>/<enc>+<key>` | `<key>` | ordered-by-`field` listing across all `T` |
-| scoped index | `<ks>/s/<tid>/<scope>~<order>/<enc(sv)>+<enc(ov)>+<key>` | `<key>` | within scope value `<enc(sv)>`, ordered by `order` |
+| global index | `<ks>/x/<tid>/<ix>/<enc>+<key>` | `<key>` | ordered listing across all `T` |
+| scoped index | `<ks>/s/<tid>/<ix>/<enc(sv)>+<enc(ov)>+<key>` | `<key>` | within scope value `<enc(sv)>`, ordered by the order field |
 | manifest | `<ks>/m/<tid>/<key>` | `[]manifestEntry` | the exact index entries object `<key>` currently occupies (compact components; §note 3) |
 | metadata | `<ks>/meta/<tid>` | `IndexDescriptor` | the type's registered indexes, for evolution detection |
 
-Where `<enc>` / `<enc(...)>` is the **order-preserving base64** encoding of a
-field value (§9), `<field>`/`<order>` the order field, `<scope>` the leading
-scope field, and `<tid>` the encoded type id (§9.2). Keys are entirely printable
-ASCII — no NUL, no binary bytes.
+Where `<tid>` is the **stable type id** and `<ix>` the **stable index id** (both
+caller-assigned and independent of Go identifiers, §9); `<enc>` / `<enc(...)>` is
+the **order-preserving base64** encoding of a field value (§9). Keys are entirely
+printable ASCII — no NUL, no binary bytes. Because the layout embeds no Go
+identifier, renaming a type or field, or moving a package, never changes a key.
 
 Notes:
 
@@ -141,15 +161,17 @@ Notes:
    are unambiguous. The object key is also stored in the index **value**, so a
    keys-only scan need not parse it out.
 2. `/` remains only as the fixed structural path separator between segments; it
-   never appears inside an `<enc(...)>` value or inside `<tid>` (§9.2), so it is
-   never confused with data.
+   never appears inside an `<enc(...)>` value, a `<tid>`, or an `<ix>` (§9), so it
+   is never confused with data. The scoped index needs no `<scope>~<order>`
+   composite segment any more — the single stable `<ix>` names the index — so `~`
+   is no longer part of the layout.
 3. Manifests record the **actually written** index entries, so stale-link
    removal (§7.2) is correct even after the registered index set changes (§7.7,
    §7.8). To avoid storing the redundant `<ks>/<class>/<tid>/` prefix and the
    repeated trailing `+<key>` suffix in every entry, a manifest does **not** store
    full index keys; it stores, per entry, only the **variable components** — the
-   class (global/scoped), the index path (`<field>`, or `<scope>~<order>`), and
-   the encoded field value(s) (`<enc>`, or `<enc(sv)>` and `<enc(ov)>`). The full
+   class (global/scoped), the stable index id `<ix>`, and the encoded field
+   value(s) (`<enc>`, or `<enc(sv)>` and `<enc(ov)>`). The full
    index key is reconstructed on read by prepending `<ks>/<class>/<tid>/` and
    appending `+<key>`, both of which are known from the manifest's own location.
    This is equivalent to storing the full keys — reconstruction reproduces exactly
@@ -161,7 +183,7 @@ Notes:
    ```go
    type manifestEntry struct {
        Scoped bool   // false: global index; true: scoped index
-       Path   string // <field> (global) or "<scope>~<order>" (scoped)
+       Index  string // stable index id <ix>
        Enc    string // <enc> (global) or <enc(sv)> (scoped)
        Enc2   string // "" (global) or <enc(ov)> (scoped)
    }
@@ -238,23 +260,44 @@ transaction should hold.
 `New(keyspace, opts...)` builds a Store from configuration only — no I/O, no
 `kv.Database`. Options:
 
-- `WithIndexField[T](field)` registers a **global** index on `field` of `T`.
-- `WithScopedIndexField[T](scopeField, orderField)` registers an **account-scoped**
-  index: within each `scopeField` value, ordered by `orderField`.
+- `WithType[T](typeID)` registers `T` under the **stable type id** `typeID`, the
+  on-disk namespace for all of `T`'s records (§9). A type must be registered here
+  before any index is registered for it.
+- `WithIndexField[T](indexID, field)` registers a **global** index under the
+  **stable index id** `indexID`, sourced from the exported struct field named
+  `field`.
+- `WithScopedIndexField[T](indexID, scopeField, orderField)` registers an
+  **account-scoped** index under `indexID`: within each `scopeField` value,
+  ordered by `orderField`.
+
+The stable ids are chosen by the caller and are independent of Go identifiers, so
+the persisted layout survives renaming a type or field or moving a package. The Go
+field names are used at registration time (resolved by reflection to extract and
+encode values) and as the **scan address**: scans name the source field(s), not
+the index id (§7.5, §7.6). For that to be unambiguous, `New` allows **at most one
+global index per source field** and **at most one scoped index per
+`(scopeField, orderField)` pair** — redundant registrations otherwise — so a field
+name resolves to exactly one index. A field rename therefore updates the
+registration and the scan call sites (source only); the stored layout, keyed by
+the stable id, is unchanged.
 
 `New` reflects each registered `T`, validates eagerly, and **returns a non-nil
-error** on any configuration error: an empty keyspace, a type that is not a
-struct, an unknown or unexported field name, a field whose type is not in §5, or
-a duplicate index registration. On error `New` returns a nil `*Store`. Because
-misconfiguration is a programmer error surfaced at startup, callers **SHOULD**
-treat a `New` error as fatal.
+error** on any configuration error: an empty keyspace, a type/index id that is not
+key-safe (§9) or is a duplicate, a type that is not a struct, an index registered
+for a type not first registered with `WithType`, an unknown or unexported field
+name, a field whose type is not in §5, a duplicate index registration (by id, by
+global source field, or by scoped `(scopeField, orderField)` pair). On error `New`
+returns a nil `*Store`. Because misconfiguration is a programmer error surfaced at
+startup, callers **SHOULD** treat a `New` error as fatal.
 
 ### 7.2 Set — create or overwrite (the core operation)
 
 `Set[T](ctx, s, rw, key, value)` stores `value` under `key` and reconciles every
 index registered for `T`, within the caller's `rw`:
 
-1. `key` is validated (§2); an invalid key fails with `ErrInvalidKey`, no change.
+1. `T` **MUST** be registered with `WithType` (§3.2); otherwise `Set` fails with
+   `ErrUnregisteredType`, no change. `key` is validated (§2); an invalid key fails
+   with `ErrInvalidKey`, no change.
 2. **Read the manifest** `m/<tid>/<key>`. If present, its entries reconstruct
    (§4 note 3) the index keys the currently-stored object occupies.
 3. Compute the **new** index keys from `value` for each registered field.
@@ -274,13 +317,15 @@ by `Reindex`, §7.8).
 ### 7.3 Get
 
 `Get[T](ctx, s, r, key)` returns the object under `key` decoded as `T`, or
-`os.ErrNotExist`. Callers materialize a scan result by calling `Get` for each
-returned key, under the scan's `kv.Reader` for a consistent view (§6, item 4).
+`os.ErrNotExist`; an unregistered `T` fails with `ErrUnregisteredType`. Callers
+materialize a scan result by calling `Get` for each returned key, under the scan's
+`kv.Reader` for a consistent view (§6, item 4).
 
 ### 7.4 Delete
 
 `Delete[T](ctx, s, rw, key)` removes the object under `key` and all of its index
-links, within the caller's `rw`:
+links, within the caller's `rw`. An unregistered `T` fails with
+`ErrUnregisteredType`.
 
 1. Read the manifest `m/<tid>/<key>`. If absent, `Delete` is a no-op and
    returns nil.
@@ -297,26 +342,32 @@ holds the key, so a scan is a single contiguous range read that never touches th
 objects. Callers materialize with `Get` (§7.3).
 
 - `AscendByField[T, F](ctx, s, r, field, beg, end, errp)` yields keys in
-  **ascending** order of `field` over the half-open range `[beg, end)` (`*F`
-  bounds; a nil bound is unbounded).
+  **ascending** order of the global index whose source field is `field`, over the
+  half-open range `[beg, end)` (`*F` bounds; a nil bound is unbounded).
 - `DescendByField` is the descending counterpart over `(end, beg]`.
 - `ListByField[T, F](ctx, s, r, field, value, errp)` yields the keys whose `field`
   **equals** `value` (a non-unique point lookup) — the degenerate single-value
   range.
 
-Rules: `field` **MUST** be a registered global index of `T` and `F` **MUST** be
-its type, else the iterator yields nothing and sets `*errp` (`ErrUnknownIndex`);
-keys tie-break by object key for a deterministic order; any kv/gob error stops
-iteration and is reported through `errp` (matching `kvutil.AscendGob`).
+Scans address an index by its **source field name**; the store resolves it to the
+index (whose on-disk identity is the stable id). This resolution is unambiguous
+because `New` allows **at most one global index per source field** (§7.1). Rules:
+`field` **MUST** be the source field of a registered global index of `T` and `F`
+**MUST** be that field's type, else the iterator yields nothing and sets `*errp`
+(`ErrUnknownIndex`); keys tie-break by object key for a deterministic order; any
+kv/gob error stops iteration and is reported through `errp` (matching
+`kvutil.AscendGob`).
 
 ### 7.6 Scoped scans — return keys
 
 The scoped counterparts iterate **within a single scope value**, passed by value
-(type `S`). `(scopeField, orderField)` **MUST** name a registered scoped index and
-`S`/`F` **MUST** match its field types (`ErrUnknownIndex` otherwise). Because the
-range is confined to the scope's sub-range, a scoped scan **never reads another
-scope's index entries** — the tenancy isolation property, enforced by the key
-range itself.
+(type `S`). They address the index by its `(scopeField, orderField)` field names,
+which name **at most one** scoped index (§7.1), so resolution is unambiguous; that
+pair **MUST** name a registered scoped index of `T` and `S`/`F` **MUST** match its
+scope- and order-field types (`ErrUnknownIndex` otherwise). Because the range is
+confined to the scope's sub-range, a scoped scan **never reads another scope's
+index entries** — the tenancy isolation property, enforced by the key range
+itself.
 
 - `AscendByScopedField[T, S, F](ctx, s, r, scopeField, orderField, scope, beg, end, errp)`
 - `DescendByScopedField[T, S, F](...)`
@@ -325,9 +376,12 @@ range itself.
 
 ### 7.7 CheckIndexes / SyncIndexes — evolution detection
 
-The Store persists a per-type `IndexDescriptor` (its registered indexes, with
-field names and types) at `meta/<tid>` so a later build can detect that a
-type's indexes changed across an upgrade.
+The Store persists a per-type `IndexDescriptor` (its registered indexes, keyed by
+stable index id, with encoding classes and the source field names as diagnostics)
+at `meta/<tid>` so a later build can detect that a type's indexes changed across
+an upgrade. Indexes match across versions by their **stable index id**, so a
+source-field rename (same id, same encoding class) is **not** a change and needs
+no reindex (only an encoding-class change is, §7.7 below).
 
 - `CheckIndexes(ctx, s, db)` reads the stored descriptors, compares them against
   the currently registered indexes, and returns the differences (`[]IndexChange`,
@@ -335,20 +389,20 @@ type's indexes changed across an upgrade.
   **read-only**. A type with **no stored descriptor yet** (first run) has its
   indexes reported as `IndexAdded`; nothing is written implicitly.
 - `SyncIndexes(ctx, s, db, typeID)` writes the current registered indexes of the
-  **single type** named by `typeID` (the fully-qualified name carried in
-  `IndexChange.TypeID`) as its new baseline descriptor. `SyncIndexesAll(ctx, s,
-  db)` does so for every registered type. The application calls the sync **once the
-  current definitions are accepted**: on first run, or after reconciling that
-  type's data with `Reindex` (§7.8). It is non-generic — identifying the type by
-  string lets an application drive it directly from `CheckIndexes` results without
-  naming Go types.
+  **single type** named by `typeID` (the stable id carried in
+  `IndexChange.TypeID`) as its new baseline descriptor. The application calls it
+  **once that type's definitions are accepted**: on first run, or after
+  reconciling that type's data with `Reindex` (§7.8). It is non-generic —
+  identifying the type by string lets an application drive it directly from
+  `CheckIndexes` results without naming Go types.
 
-  Accepting a baseline is deliberately per-type and pairs with `Reindex`: a
-  descriptor asserts "this type's data matches these definitions," so an
-  application **MUST NOT** sync a type whose data it has not reconciled. When
+  Sync is **per-type only** (there is no whole-store variant) and pairs with
+  `Reindex`: a descriptor asserts "this type's data matches these definitions," so
+  an application **MUST NOT** sync a type whose data it has not reconciled. When
   several types changed but only some were reindexed, call `SyncIndexes` for each
-  reconciled `typeID` — `SyncIndexesAll` would wrongly record the un-reconciled
-  types as in sync, hiding their pending work from the next `CheckIndexes`.
+  reconciled `typeID` — a whole-store sync would wrongly record the un-reconciled
+  types as in sync, hiding their pending work from the next `CheckIndexes`; the
+  per-type-only surface makes that mistake unavailable.
 
 A detected change indicates that indexes were added, removed, or **re-typed**
 (same index identity, changed field type ⇒ different encoding ⇒ must be rebuilt).
@@ -390,10 +444,9 @@ feeds those ids straight back to reindex exactly the types that changed. `typeID
 its indexes de-registered) drops the removed indexes' entries, but a type removed
 from the registry entirely has no plan and so cannot be reindexed (whole-type
 purge is migration orchestration, out of scope, §1.2.4, §12); `Reindex` returns
-an error for an unknown `typeID`.
-
-`ReindexAll(ctx, s, db)` applies `Reindex` to **every registered type**, the
-whole-store convenience for a full reconcile.
+an error for an unknown `typeID`. `Reindex` is **per-type only** (there is no
+whole-store variant); an application reconciling several types calls it for each,
+pairing each with `SyncIndexes` for that type (§7.7).
 
 v1 `Reindex` performs its work in the transactions it opens on `db`; it is **not
 resumable or chunked**, so it is intended for bounded collections or maintenance
@@ -422,17 +475,25 @@ type Store struct { /* unexported */ }
 type Option func(*Store) error
 
 // New builds a Store under the single keyspace. It returns a non-nil error (and a
-// nil *Store) on an empty keyspace or a bad index registration (non-struct type,
-// unknown/unexported field, unsupported field type, duplicate).
+// nil *Store) on an empty keyspace or a bad registration (non-struct type, invalid
+// or duplicate type/index id, index before WithType, unknown/unexported field,
+// unsupported field type, duplicate).
 func New(keyspace string, opts ...Option) (*Store, error)
 
-// WithIndexField registers a global index on field (of type T). The field type
-// MUST be string, an int/uint kind, or time.Time.
-func WithIndexField[T any](field string) Option
+// WithType registers T under the stable, key-safe type id typeID (the on-disk
+// namespace), independent of T's Go package path and name. Required before
+// indexing T.
+func WithType[T any](typeID string) Option
 
-// WithScopedIndexField registers an account-scoped index: within each scopeField value
-// of T, objects are ordered by orderField. Both field types MUST be as above.
-func WithScopedIndexField[T any](scopeField, orderField string) Option
+// WithIndexField registers a global index under the stable index id indexID,
+// sourced from the exported field named field (of type T). The field type MUST be
+// string, an int/uint kind, or time.Time.
+func WithIndexField[T any](indexID, field string) Option
+
+// WithScopedIndexField registers an account-scoped index under indexID: within
+// each scopeField value of T, objects are ordered by orderField. Both field types
+// MUST be as above.
+func WithScopedIndexField[T any](indexID, scopeField, orderField string) Option
 
 // ---- Data plane: composed into the caller's transaction ----
 
@@ -452,35 +513,37 @@ func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.
 
 // ---- Maintenance plane: manages its own transactions via db ----
 
-// Reindex reconciles the records of the type named by typeID (the fully-qualified
-// name reported in IndexChange.TypeID); ReindexAll does so for every registered
-// type. Non-generic: the type is identified by string, so an application can feed
-// CheckIndexes results straight back without naming Go types.
+// Reindex reconciles the records of the one type named by the stable typeID (as
+// reported in IndexChange.TypeID). Per-type only and non-generic: the type is
+// identified by string, so an application can feed CheckIndexes results straight
+// back, reindexing each changed type, without naming Go types.
 func Reindex(ctx context.Context, s *Store, db kv.Database, typeID string) error
-func ReindexAll(ctx context.Context, s *Store, db kv.Database) error
 
-// CheckIndexes reports drift for all types at once (tagged per TypeID).
+// CheckIndexes reports drift for all types at once (tagged per stable TypeID).
 func CheckIndexes(ctx context.Context, s *Store, db kv.Database) ([]IndexChange, error)
 
-// SyncIndexes accepts one type's (typeID's) definitions as the new baseline;
-// SyncIndexesAll does so for every registered type. Sync a type only after
-// reconciling its data.
+// SyncIndexes accepts one type's (stable typeID's) definitions as the new
+// baseline. Per-type only; sync a type only after reconciling its data.
 func SyncIndexes(ctx context.Context, s *Store, db kv.Database, typeID string) error
-func SyncIndexesAll(ctx context.Context, s *Store, db kv.Database) error
 
-// IndexDescriptor is the persisted description of a type's registered indexes.
+// IndexDescriptor is the persisted description of a type's registered indexes,
+// keyed on disk by the stable type id.
 type IndexDescriptor struct {
 	Version int          // descriptor format version (starts at 1)
-	TypeID  string       // fully-qualified Go type name
-	Indexes []IndexDesc  // canonical (sorted) list
+	TypeID  string       // stable type id (the on-disk namespace)
+	GoType  string       // current Go type name, non-authoritative diagnostic
+	Indexes []IndexDesc  // canonical (sorted by index id) list
 }
 
-// IndexDesc describes one registered index.
+// IndexDesc describes one registered index; its identity is the stable Index id.
+// The *Field names are non-authoritative diagnostics — a source-field rename is
+// not a change; only an encoding-class change is.
 type IndexDesc struct {
+	Index      string // stable index id (identity)
 	Scoped     bool
-	ScopeField string // "" for a global index
+	ScopeField string // Go source field name, diagnostic ("" for a global index)
 	ScopeType  string // encoding class of the scope field: "string"|"int"|"uint"|"time"
-	OrderField string
+	OrderField string // Go source field name, diagnostic
 	OrderType  string // encoding class of the order field: "string"|"int"|"uint"|"time"
 }
 
@@ -490,21 +553,22 @@ type IndexChangeKind int
 const (
 	IndexAdded IndexChangeKind = iota + 1
 	IndexRemoved
-	IndexChanged // same index identity, changed field type/encoding
+	IndexChanged // same index id, changed encoding class
 )
 
 // IndexChange is one difference between registered and persisted indexes.
 type IndexChange struct {
-	TypeID string
+	TypeID string // stable type id (as taken by Reindex/SyncIndexes)
 	Kind   IndexChangeKind
-	Index  string // "created" (global) or "AccountID~CreatedAt" (scoped)
+	Index  string // stable index id
 	Detail string // human-readable description
 }
 
 // Sentinel errors (comparable with errors.Is). A missing object is os.ErrNotExist.
 var (
-	ErrInvalidKey   error // empty key or a key containing NUL
-	ErrUnknownIndex error // scan named an index not registered for T, or F/S mismatched
+	ErrInvalidKey       error // empty key or a key containing NUL
+	ErrUnknownIndex     error // scan named an index not registered for T, or F/S mismatched
+	ErrUnregisteredType error // Set/Get/Delete named a type not registered with WithType
 )
 ```
 
@@ -540,15 +604,19 @@ partial group zero-padded and **no `=` padding**. Per field type:
 
 Numeric/time encodings are fixed-width; string encodings are variable-width.
 
-### 9.2 Type id encoding
+### 9.2 Type and index ids
 
-The `<tid>` segment is `base64url(PkgPath) + "." + Name()`, where `PkgPath` and
-`Name` come from `reflect.Type` and `base64url` is Go's `RawURLEncoding`
-(alphabet `A-Za-z0-9-_`, no `/`, no `.`, no padding). Because base64url emits no
-`.`, the first `.` in `<tid>` unambiguously separates the encoded package path
-from the type name, so the **original package path is fully recoverable**
-(base64url-decode the part before the first `.`); `Name` is stored verbatim. This
-is lossless and `/`-free — no hashing.
+The type id `<tid>` and index id `<ix>` segments are **caller-assigned stable
+strings**, not derived from Go identifiers. Each **MUST** be non-empty and
+key-safe: composed of `A`–`Z`, `a`–`z`, `0`–`9`, `_`, `.`, and `-` only. That
+alphabet excludes the `/` segment separator and the `+` value separator (and any
+binary byte), so ids drop into a key segment verbatim with no encoding and never
+collide with structural characters. `New` validates every id and rejects
+duplicates (a type id reused across types, or an index id reused within a type).
+Because the ids carry no package path or Go name, renaming a type or field or
+moving a package leaves every key unchanged. Every stored type must carry a
+`WithType` id (§3.2) — there is no id derived from Go identifiers, so the layout
+never depends on them.
 
 ### 9.3 Separator and ordering
 

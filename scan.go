@@ -16,7 +16,9 @@ import (
 // All scans return object keys (SPEC §7.5): the index entry already holds the
 // key in its value, so a scan is a single contiguous range read that never
 // touches the objects. Callers materialize with Get under the scan's reader for
-// a consistent view (SPEC §6 item 4).
+// a consistent view (SPEC §6 item 4). Scans address an index by its source field
+// name(s); the store resolves that to the index (whose on-disk identity is a
+// stable id). New guarantees a field name resolves to at most one index (§7.1).
 
 // readKey drains an index-entry value into the object key it holds.
 func readKey(vr io.Reader) (string, error) {
@@ -27,35 +29,62 @@ func readKey(vr io.Reader) (string, error) {
 	return string(b), nil
 }
 
-// globalIndexFor resolves the registered global index named field on type t, and
-// checks the scan's element type F matches the field's Go type. It reports
-// ErrUnknownIndex (into errp) when the type is unregistered, the field is not a
-// global index, or F mismatches (SPEC §7.5).
-func (s *Store) globalIndexFor(t reflect.Type, field string, ftype reflect.Type, errp *error) (tid string, gi *globalIndex, ok bool) {
+// globalIndexForField resolves the global index whose source field is field on
+// type t, and checks the scan's element type F matches that field's Go type. It
+// reports ErrUnknownIndex (into errp) when the type is unregistered, no global
+// index is on field, or F mismatches (SPEC §7.5).
+func (s *Store) globalIndexForField(t reflect.Type, field string, ftype reflect.Type, errp *error) (tid string, gi *globalIndex, ok bool) {
 	tp := s.plans[t]
 	if tp == nil {
-		*errp = fmt.Errorf("%w: type %s has no registered indexes", ErrUnknownIndex, typeString(t))
+		*errp = fmt.Errorf("%w: type %s is not registered", ErrUnknownIndex, typeString(t))
 		return "", nil, false
 	}
-	gi = tp.globals[field]
+	gi = tp.globalByField[field]
 	if gi == nil {
-		*errp = fmt.Errorf("%w: no global index %q on %s", ErrUnknownIndex, field, tp.typeName)
+		*errp = fmt.Errorf("%w: no global index on field %q of type %q", ErrUnknownIndex, field, tp.tid)
 		return "", nil, false
 	}
 	if ftype != gi.ftype {
-		*errp = fmt.Errorf("%w: global index %q on %s is %s, not %s", ErrUnknownIndex, field, tp.typeName, gi.ftype, ftype)
+		*errp = fmt.Errorf("%w: global index on %q of type %q is %s, not %s", ErrUnknownIndex, field, tp.tid, gi.ftype, ftype)
 		return "", nil, false
 	}
 	return tp.tid, gi, true
 }
 
+// scopedIndexForPair resolves the scoped index whose (scopeField, orderField) is
+// (scopeField, orderField) on type t, and checks the scan's scope type S and
+// element type F match those fields' Go types. It reports ErrUnknownIndex (into
+// errp) when the type is unregistered, no scoped index is on that pair, or S/F
+// mismatch (SPEC §7.6).
+func (s *Store) scopedIndexForPair(t reflect.Type, scopeField, orderField string, stype, ftype reflect.Type, errp *error) (tid string, si *scopedIndex, ok bool) {
+	tp := s.plans[t]
+	if tp == nil {
+		*errp = fmt.Errorf("%w: type %s is not registered", ErrUnknownIndex, typeString(t))
+		return "", nil, false
+	}
+	si = tp.scopedByPair[[2]string{scopeField, orderField}]
+	if si == nil {
+		*errp = fmt.Errorf("%w: no scoped index on (%s, %s) of type %q", ErrUnknownIndex, scopeField, orderField, tp.tid)
+		return "", nil, false
+	}
+	if stype != si.scopeType {
+		*errp = fmt.Errorf("%w: scope field %q of type %q is %s, not %s", ErrUnknownIndex, scopeField, tp.tid, si.scopeType, stype)
+		return "", nil, false
+	}
+	if ftype != si.orderType {
+		*errp = fmt.Errorf("%w: order field %q of type %q is %s, not %s", ErrUnknownIndex, orderField, tp.tid, si.orderType, ftype)
+		return "", nil, false
+	}
+	return tp.tid, si, true
+}
+
 // AscendByField yields the keys of objects of type T in ascending order of the
-// registered global index field, over the half-open value range [beg, end); a
-// nil bound is unbounded. On an unregistered index or an F-type mismatch it
-// yields nothing and sets *errp to ErrUnknownIndex (SPEC §7.5).
+// global index on field, over the half-open value range [beg, end); a nil bound
+// is unbounded. On an unregistered index or an F-type mismatch it yields nothing
+// and sets *errp to ErrUnknownIndex (SPEC §7.5).
 func AscendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, field string, beg, end *F, errp *error) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		tid, gi, ok := s.globalIndexFor(reflect.TypeFor[T](), field, reflect.TypeFor[F](), errp)
+		tid, gi, ok := s.globalIndexForField(reflect.TypeFor[T](), field, reflect.TypeFor[F](), errp)
 		if !ok {
 			return
 		}
@@ -69,7 +98,7 @@ func AscendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, fie
 // the inclusive low bound and end the exclusive high bound for both (SPEC §7.5).
 func DescendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, field string, beg, end *F, errp *error) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		tid, gi, ok := s.globalIndexFor(reflect.TypeFor[T](), field, reflect.TypeFor[F](), errp)
+		tid, gi, ok := s.globalIndexForField(reflect.TypeFor[T](), field, reflect.TypeFor[F](), errp)
 		if !ok {
 			return
 		}
@@ -78,67 +107,20 @@ func DescendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, fi
 	}
 }
 
-// ListByField yields the keys of objects whose global index field equals value —
-// a non-unique point lookup, the degenerate single-value range (SPEC §7.5). Keys
-// are ordered by object key.
+// ListByField yields the keys of objects whose field equals value — a non-unique
+// point lookup, the degenerate single-value range (SPEC §7.5). Keys are ordered
+// by object key.
 func ListByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, field string, value F, errp *error) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		tid, gi, ok := s.globalIndexFor(reflect.TypeFor[T](), field, reflect.TypeFor[F](), errp)
+		tid, gi, ok := s.globalIndexForField(reflect.TypeFor[T](), field, reflect.TypeFor[F](), errp)
 		if !ok {
 			return
 		}
-		// Exact match: every such entry shares the prefix <field-prefix><enc>+.
+		// Exact match: every such entry shares the prefix <index-prefix><enc>+.
 		enc := encodeReflect(gi.kind, reflect.ValueOf(value))
-		bkey, ekey := kvutil.PrefixRange(s.globalFieldPrefix(tid, field) + enc + sep)
+		bkey, ekey := kvutil.PrefixRange(s.globalIndexPrefix(tid, gi.id) + enc + sep)
 		yieldKeys(r.Ascend(ctx, bkey, ekey, errp), yield, errp)
 	}
-}
-
-// globalRange maps a [beg, end) value range to the kv key range over the field's
-// index entries (SPEC §4, §7.5). A nil bound falls back to the field's full
-// prefix range. Because the encoding is order-preserving and the '+' separator
-// sorts below the base64 alphabet, beg (inclusive) is prefix+enc(beg) and end
-// (exclusive) is prefix+enc(end): an object with value==end sorts after
-// prefix+enc(end) (it appends "+<key>") and is therefore excluded, while one
-// with value==beg sorts at or after prefix+enc(beg) and is included.
-func globalRange[F any](s *Store, tid string, gi *globalIndex, beg, end *F) (bkey, ekey string) {
-	prefix := s.globalFieldPrefix(tid, gi.field)
-	bkey, ekey = kvutil.PrefixRange(prefix)
-	if beg != nil {
-		bkey = prefix + encodeReflect(gi.kind, reflect.ValueOf(*beg))
-	}
-	if end != nil {
-		ekey = prefix + encodeReflect(gi.kind, reflect.ValueOf(*end))
-	}
-	return bkey, ekey
-}
-
-// scopedIndexFor resolves the registered scoped index (scopeField, orderField)
-// on type t, and checks the scan's scope type S and element type F match the
-// index's scope- and order-field Go types. It reports ErrUnknownIndex (into
-// errp) when the type is unregistered, the pair is not a scoped index, or S/F
-// mismatch (SPEC §7.6).
-func (s *Store) scopedIndexFor(t reflect.Type, scopeField, orderField string, stype, ftype reflect.Type, errp *error) (tid string, si *scopedIndex, ok bool) {
-	tp := s.plans[t]
-	if tp == nil {
-		*errp = fmt.Errorf("%w: type %s has no registered indexes", ErrUnknownIndex, typeString(t))
-		return "", nil, false
-	}
-	name := scopeField + "~" + orderField
-	si = tp.scopeds[name]
-	if si == nil {
-		*errp = fmt.Errorf("%w: no scoped index %q on %s", ErrUnknownIndex, name, tp.typeName)
-		return "", nil, false
-	}
-	if stype != si.scopeType {
-		*errp = fmt.Errorf("%w: scope field %q on %s is %s, not %s", ErrUnknownIndex, scopeField, tp.typeName, si.scopeType, stype)
-		return "", nil, false
-	}
-	if ftype != si.orderType {
-		*errp = fmt.Errorf("%w: order field %q on %s is %s, not %s", ErrUnknownIndex, orderField, tp.typeName, si.orderType, ftype)
-		return "", nil, false
-	}
-	return tp.tid, si, true
 }
 
 // AscendByScopedField yields the keys of objects of type T within a single scope
@@ -149,11 +131,11 @@ func (s *Store) scopedIndexFor(t reflect.Type, scopeField, orderField string, st
 // mismatch it yields nothing and sets *errp to ErrUnknownIndex.
 func AscendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, beg, end *F, errp *error) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		tid, si, ok := s.scopedIndexFor(reflect.TypeFor[T](), scopeField, orderField, reflect.TypeFor[S](), reflect.TypeFor[F](), errp)
+		tid, si, ok := s.scopedIndexForPair(reflect.TypeFor[T](), scopeField, orderField, reflect.TypeFor[S](), reflect.TypeFor[F](), errp)
 		if !ok {
 			return
 		}
-		base := s.scopedScopePrefix(tid, si.name, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
+		base := s.scopedScopePrefix(tid, si.id, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
 		bkey, ekey := scopedRange(base, si, beg, end)
 		yieldKeys(r.Ascend(ctx, bkey, ekey, errp), yield, errp)
 	}
@@ -163,11 +145,11 @@ func AscendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r k
 // the same in-scope value interval [beg, end), reversed (SPEC §7.6).
 func DescendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, beg, end *F, errp *error) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		tid, si, ok := s.scopedIndexFor(reflect.TypeFor[T](), scopeField, orderField, reflect.TypeFor[S](), reflect.TypeFor[F](), errp)
+		tid, si, ok := s.scopedIndexForPair(reflect.TypeFor[T](), scopeField, orderField, reflect.TypeFor[S](), reflect.TypeFor[F](), errp)
 		if !ok {
 			return
 		}
-		base := s.scopedScopePrefix(tid, si.name, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
+		base := s.scopedScopePrefix(tid, si.id, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
 		bkey, ekey := scopedRange(base, si, beg, end)
 		yieldKeys(r.Descend(ctx, bkey, ekey, errp), yield, errp)
 	}
@@ -178,20 +160,39 @@ func DescendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r 
 // Keys are ordered by object key.
 func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, value F, errp *error) iter.Seq[string] {
 	return func(yield func(string) bool) {
-		tid, si, ok := s.scopedIndexFor(reflect.TypeFor[T](), scopeField, orderField, reflect.TypeFor[S](), reflect.TypeFor[F](), errp)
+		tid, si, ok := s.scopedIndexForPair(reflect.TypeFor[T](), scopeField, orderField, reflect.TypeFor[S](), reflect.TypeFor[F](), errp)
 		if !ok {
 			return
 		}
-		base := s.scopedScopePrefix(tid, si.name, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
+		base := s.scopedScopePrefix(tid, si.id, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
 		enc := encodeReflect(si.orderKind, reflect.ValueOf(value))
 		bkey, ekey := kvutil.PrefixRange(base + enc + sep)
 		yieldKeys(r.Ascend(ctx, bkey, ekey, errp), yield, errp)
 	}
 }
 
+// globalRange maps a [beg, end) value range to the kv key range over the index's
+// entries (SPEC §4, §7.5). A nil bound falls back to the index's full prefix
+// range. Because the encoding is order-preserving and the '+' separator sorts
+// below the base64 alphabet, beg (inclusive) is prefix+enc(beg) and end
+// (exclusive) is prefix+enc(end): an object with value==end sorts after
+// prefix+enc(end) (it appends "+<key>") and is therefore excluded, while one with
+// value==beg sorts at or after prefix+enc(beg) and is included.
+func globalRange[F any](s *Store, tid string, gi *globalIndex, beg, end *F) (bkey, ekey string) {
+	prefix := s.globalIndexPrefix(tid, gi.id)
+	bkey, ekey = kvutil.PrefixRange(prefix)
+	if beg != nil {
+		bkey = prefix + encodeReflect(gi.kind, reflect.ValueOf(*beg))
+	}
+	if end != nil {
+		ekey = prefix + encodeReflect(gi.kind, reflect.ValueOf(*end))
+	}
+	return bkey, ekey
+}
+
 // scopedRange maps an in-scope [beg, end) order-value range to the kv key range,
-// starting from base (the scope's prefix, already ending in the separator). A
-// nil bound falls back to base's full prefix range, so the scan stays within the
+// starting from base (the scope's prefix, already ending in the separator). A nil
+// bound falls back to base's full prefix range, so the scan stays within the
 // scope. The inclusive-beg / exclusive-end argument is the same as globalRange.
 func scopedRange[F any](base string, si *scopedIndex, beg, end *F) (bkey, ekey string) {
 	bkey, ekey = kvutil.PrefixRange(base)

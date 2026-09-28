@@ -25,18 +25,20 @@ const (
 var timeType = reflect.TypeFor[time.Time]()
 
 // globalIndex is a resolved global index: one field of T, ordered across all
-// objects of the type (SPEC §3.3, §7.5).
+// objects of the type, identified on disk by its stable id (SPEC §3.3, §7.5).
 type globalIndex struct {
-	field string       // field name as registered
+	id    string       // stable index id (the on-disk identity)
+	field string       // Go source field name (diagnostic / reflection wiring)
 	index []int        // reflect field-index path (StructField.Index)
 	kind  fieldKind    // how to encode the field value
 	ftype reflect.Type // the field's Go type, for scan F-parameter validation
 }
 
 // scopedIndex is a resolved account-scoped index: within each scopeField value,
-// objects are ordered by orderField (SPEC §3.3, §7.6).
+// objects are ordered by orderField, identified on disk by its stable id (SPEC
+// §3.3, §7.6).
 type scopedIndex struct {
-	name       string // identity "scopeField~orderField"
+	id         string // stable index id (the on-disk identity)
 	scopeField string
 	scopeIndex []int
 	scopeKind  fieldKind
@@ -47,49 +49,132 @@ type scopedIndex struct {
 	orderType  reflect.Type
 }
 
-// typePlan holds everything reflected once for a registered type T: its identity
-// and the resolved global and scoped indexes. It is built by New and never
-// mutated afterward (SPEC §7.1).
+// typePlan holds everything reflected once for a registered type T: its stable
+// on-disk id, its Go name (diagnostic), and the resolved indexes. Indexes are
+// keyed by stable index id (the on-disk identity) and also indexed by source
+// field(s) so scans can address them by field name (SPEC §7.5, §7.6). It is built
+// by New and never mutated afterward (SPEC §7.1).
 type typePlan struct {
-	rtype    reflect.Type
-	typeName string // fully-qualified name (PkgPath + "." + Name)
-	tid      string // encoded, "/"-free key segment (SPEC §9.2)
-	globals  map[string]*globalIndex
-	scopeds  map[string]*scopedIndex
+	rtype   reflect.Type
+	goType  string // Go fully-qualified name (PkgPath + "." + Name), diagnostic
+	tid     string // stable, caller-assigned type id (the on-disk namespace)
+	globals map[string]*globalIndex
+	scopeds map[string]*scopedIndex
+
+	// globalByField resolves a global scan's field name to its index; scopedByPair
+	// resolves a scoped scan's (scopeField, orderField) to its index. New enforces
+	// that these keys are unique, so a field name names exactly one index.
+	globalByField map[string]*globalIndex
+	scopedByPair  map[[2]string]*scopedIndex
 }
 
-// planFor returns the plan for t, creating an empty one on first use. It fails if
-// t is not a struct type (SPEC §7.1).
-func (s *Store) planFor(t reflect.Type) (*typePlan, error) {
+// hasIndexID reports whether id is already used by a global or scoped index.
+func (tp *typePlan) hasIndexID(id string) bool {
+	if _, ok := tp.globals[id]; ok {
+		return true
+	}
+	_, ok := tp.scopeds[id]
+	return ok
+}
+
+// addGlobal registers a resolved global index, rejecting a duplicate index id or
+// a second global index on the same source field (SPEC §7.1, §7.5).
+func (tp *typePlan) addGlobal(gi *globalIndex) error {
+	if tp.hasIndexID(gi.id) {
+		return fmt.Errorf("duplicate index id %q on type %q", gi.id, tp.tid)
+	}
+	if _, dup := tp.globalByField[gi.field]; dup {
+		return fmt.Errorf("field %q of type %q already has a global index", gi.field, tp.tid)
+	}
+	tp.globals[gi.id] = gi
+	tp.globalByField[gi.field] = gi
+	return nil
+}
+
+// addScoped registers a resolved scoped index, rejecting a duplicate index id or
+// a second scoped index on the same (scopeField, orderField) pair (SPEC §7.1,
+// §7.6).
+func (tp *typePlan) addScoped(si *scopedIndex) error {
+	if tp.hasIndexID(si.id) {
+		return fmt.Errorf("duplicate index id %q on type %q", si.id, tp.tid)
+	}
+	pair := [2]string{si.scopeField, si.orderField}
+	if _, dup := tp.scopedByPair[pair]; dup {
+		return fmt.Errorf("type %q already has a scoped index on (%s, %s)", tp.tid, si.scopeField, si.orderField)
+	}
+	tp.scopeds[si.id] = si
+	tp.scopedByPair[pair] = si
+	return nil
+}
+
+// validateID checks that a stable type or index id is key-safe (SPEC §9): a
+// non-empty string of [A-Za-z0-9_.-], which excludes the "/" segment separator,
+// the "+" value separator, and any binary byte, so ids drop into keys verbatim.
+func validateID(kind, id string) error {
+	if id == "" {
+		return fmt.Errorf("%s id cannot be empty", kind)
+	}
+	for _, r := range id {
+		ok := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-'
+		if !ok {
+			return fmt.Errorf("%s id %q contains invalid character %q (allowed: A-Za-z0-9_.-)", kind, id, r)
+		}
+	}
+	return nil
+}
+
+// registerType registers t under the stable type id typeID (SPEC §7.1). It fails
+// if t is not a struct, typeID is not key-safe, t is already registered, or
+// typeID is already used by a different type.
+func (s *Store) registerType(t reflect.Type, typeID string) (*typePlan, error) {
 	if t.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("type %s is not a struct", typeString(t))
 	}
-	if tp, ok := s.plans[t]; ok {
-		return tp, nil
+	if err := validateID("type", typeID); err != nil {
+		return nil, err
+	}
+	if _, ok := s.plans[t]; ok {
+		return nil, fmt.Errorf("type %s is already registered", typeString(t))
+	}
+	if other, ok := s.byTID[typeID]; ok {
+		return nil, fmt.Errorf("type id %q is already used by %s", typeID, other.goType)
 	}
 	tp := &typePlan{
-		rtype:    t,
-		typeName: typeName(t),
-		tid:      encodeTypeID(t),
-		globals:  make(map[string]*globalIndex),
-		scopeds:  make(map[string]*scopedIndex),
+		rtype:         t,
+		goType:        typeName(t),
+		tid:           typeID,
+		globals:       make(map[string]*globalIndex),
+		scopeds:       make(map[string]*scopedIndex),
+		globalByField: make(map[string]*globalIndex),
+		scopedByPair:  make(map[[2]string]*scopedIndex),
 	}
 	s.plans[t] = tp
+	s.byTID[typeID] = tp
 	return tp, nil
 }
 
-// resolveGlobal validates and resolves a global index field of the plan's type.
-func (tp *typePlan) resolveGlobal(field string) (*globalIndex, error) {
+// registeredPlan returns the plan for t, or an error if t was not registered with
+// WithType (indexes require an explicit stable type id, SPEC §7.1).
+func (s *Store) registeredPlan(t reflect.Type) (*typePlan, error) {
+	tp, ok := s.plans[t]
+	if !ok {
+		return nil, fmt.Errorf("type %s must be registered with WithType before indexing it", typeString(t))
+	}
+	return tp, nil
+}
+
+// resolveGlobal validates and resolves a global index (stable id, source field).
+func (tp *typePlan) resolveGlobal(id, field string) (*globalIndex, error) {
 	sf, kind, err := resolveField(tp.rtype, field)
 	if err != nil {
 		return nil, err
 	}
-	return &globalIndex{field: field, index: sf.Index, kind: kind, ftype: sf.Type}, nil
+	return &globalIndex{id: id, field: field, index: sf.Index, kind: kind, ftype: sf.Type}, nil
 }
 
-// resolveScoped validates and resolves a scoped index (scopeField, orderField)
-// of the plan's type.
-func (tp *typePlan) resolveScoped(scopeField, orderField string) (*scopedIndex, error) {
+// resolveScoped validates and resolves a scoped index (stable id, scope field,
+// order field).
+func (tp *typePlan) resolveScoped(id, scopeField, orderField string) (*scopedIndex, error) {
 	sf, sk, err := resolveField(tp.rtype, scopeField)
 	if err != nil {
 		return nil, err
@@ -99,7 +184,7 @@ func (tp *typePlan) resolveScoped(scopeField, orderField string) (*scopedIndex, 
 		return nil, err
 	}
 	return &scopedIndex{
-		name:       scopeField + "~" + orderField,
+		id:         id,
 		scopeField: scopeField,
 		scopeIndex: sf.Index,
 		scopeKind:  sk,

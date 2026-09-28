@@ -74,8 +74,7 @@ func keyForSeq(q int64) string {
 func TestAscendByFieldOrder(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
-	// Insert out of order.
-	seedSeq(t, db, s, 3, 1, 2, 5, 4)
+	seedSeq(t, db, s, 3, 1, 2, 5, 4) // out of order
 
 	keys, err := collectAscByField[planObj, int64](t, db, s, "Seq", nil, nil)
 	if err != nil {
@@ -114,18 +113,15 @@ func TestAscendByFieldBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan error: %v", err)
 	}
-	want := []string{keyForSeq(2), keyForSeq(3)} // 2 included, 4 excluded
-	if !equalSlice(keys, want) {
+	if want := []string{keyForSeq(2), keyForSeq(3)}; !equalSlice(keys, want) { // 2 incl, 4 excl
 		t.Errorf("bounded keys = %v, want %v", keys, want)
 	}
 
-	// beg only (>= 4).
 	keys, _ = collectAscByField[planObj, int64](t, db, s, "Seq", ptr[int64](4), nil)
 	if want := []string{keyForSeq(4), keyForSeq(5)}; !equalSlice(keys, want) {
 		t.Errorf("beg-only keys = %v, want %v", keys, want)
 	}
 
-	// end only (< 3).
 	keys, _ = collectAscByField[planObj, int64](t, db, s, "Seq", nil, ptr[int64](3))
 	if want := []string{keyForSeq(1), keyForSeq(2)}; !equalSlice(keys, want) {
 		t.Errorf("end-only keys = %v, want %v", keys, want)
@@ -143,8 +139,7 @@ func TestDescendByFieldBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan error: %v", err)
 	}
-	want := []string{keyForSeq(3), keyForSeq(2)} // [2,4) reversed
-	if !equalSlice(keys, want) {
+	if want := []string{keyForSeq(3), keyForSeq(2)}; !equalSlice(keys, want) { // [2,4) reversed
 		t.Errorf("descending bounded keys = %v, want %v", keys, want)
 	}
 }
@@ -169,7 +164,6 @@ func TestEmptyRange(t *testing.T) {
 func TestListByFieldEquality(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
-	// Two objects with Name "dup", one with "solo".
 	setObj(t, db, s, "a", &planObj{AccountID: "x", CreatedAt: time.Unix(1, 0), Seq: 1, Name: "dup"})
 	setObj(t, db, s, "b", &planObj{AccountID: "x", CreatedAt: time.Unix(2, 0), Seq: 2, Name: "dup"})
 	setObj(t, db, s, "c", &planObj{AccountID: "x", CreatedAt: time.Unix(3, 0), Seq: 3, Name: "solo"})
@@ -193,7 +187,6 @@ func TestListByFieldEquality(t *testing.T) {
 func TestScanTiesOrderedByKey(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
-	// Same Seq, different keys inserted out of key order.
 	for _, k := range []string{"kc", "ka", "kb"} {
 		setObj(t, db, s, k, &planObj{AccountID: "x", CreatedAt: time.Unix(1, 0), Seq: 7, Name: "n"})
 	}
@@ -212,7 +205,7 @@ func TestScanUnknownIndex(t *testing.T) {
 	s := indexedStore(t)
 	seedSeq(t, db, s, 1)
 
-	// Unregistered field.
+	// Unindexed field name.
 	if _, err := collectAscByField[planObj, int64](t, db, s, "Nope", nil, nil); !errors.Is(err, ErrUnknownIndex) {
 		t.Errorf("unknown field: err = %v, want ErrUnknownIndex", err)
 	}
@@ -220,8 +213,7 @@ func TestScanUnknownIndex(t *testing.T) {
 	if _, err := collectAscByField[planObj, string](t, db, s, "Seq", nil, nil); !errors.Is(err, ErrUnknownIndex) {
 		t.Errorf("F mismatch: err = %v, want ErrUnknownIndex", err)
 	}
-	// A scoped-only field is not a global index (CreatedAt is only the scoped
-	// order field here).
+	// A field that only backs a scoped index has no global index.
 	if _, err := collectAscByField[planObj, time.Time](t, db, s, "CreatedAt", nil, nil); !errors.Is(err, ErrUnknownIndex) {
 		t.Errorf("scoped-only field as global: err = %v, want ErrUnknownIndex", err)
 	}
@@ -229,7 +221,7 @@ func TestScanUnknownIndex(t *testing.T) {
 	type other struct{ Z int }
 	var scanErr error
 	withR(t, db, func(ctx context.Context, r kv.Reader) error {
-		for range AscendByField[other, int](ctx, s, r, "Z", nil, nil, &scanErr) {
+		for range AscendByField[other, int](ctx, s, r, "z", nil, nil, &scanErr) {
 		}
 		return nil
 	})
@@ -245,7 +237,6 @@ func TestScanInvalidBoundsError(t *testing.T) {
 	s := indexedStore(t)
 	seedSeq(t, db, s, 1, 2, 3)
 
-	// beg (5) > end (1): the encoded begin sorts after the encoded end.
 	keys, err := collectAscByField[planObj, int64](t, db, s, "Seq", ptr[int64](5), ptr[int64](1))
 	if err == nil {
 		t.Errorf("expected an error for beg>end, got keys=%v", keys)
@@ -263,8 +254,7 @@ func TestScanStringField(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan error: %v", err)
 	}
-	// Ascending by Name: alice(k1), bob(k2), charlie(k0).
-	if want := []string{"k1", "k2", "k0"}; !equalSlice(keys, want) {
+	if want := []string{"k1", "k2", "k0"}; !equalSlice(keys, want) { // alice, bob, charlie
 		t.Errorf("string scan keys = %v, want %v", keys, want)
 	}
 }

@@ -31,38 +31,38 @@ func encodingClass(k fieldKind) string {
 	panic(fmt.Sprintf("kvgobs: unknown field kind %d", k))
 }
 
-// indexIdentity is the stable identity of one index within its type: the order
-// field name for a global index, or "scope~order" for a scoped index (SPEC §8,
-// IndexChange.Index). Because a scoped identity always contains "~" and a field
-// name never can, identities are unique across a type's indexes.
-func indexIdentity(d IndexDesc) string {
-	if d.Scoped {
-		return d.ScopeField + "~" + d.OrderField
-	}
-	return d.OrderField
+// sameEncoding reports whether two descriptors of the same index id encode
+// identically — same scoped-ness and same encoding class(es). It deliberately
+// ignores the source field names, so renaming a source field (same value, same
+// encoding) is not reported as a change and needs no reindex (SPEC §7.7).
+func sameEncoding(a, b IndexDesc) bool {
+	return a.Scoped == b.Scoped && a.ScopeType == b.ScopeType && a.OrderType == b.OrderType
 }
 
 // descTypes renders an index's encoding class(es) for a human-readable detail.
 func descTypes(d IndexDesc) string {
 	if d.Scoped {
-		return d.ScopeType + "~" + d.OrderType
+		return d.ScopeType + "/" + d.OrderType
 	}
 	return d.OrderType
 }
 
 // buildDescriptor builds the canonical IndexDescriptor for a registered type from
-// its plan (SPEC §7.7). Indexes are sorted by identity so the descriptor is
-// deterministic regardless of registration order.
+// its plan (SPEC §7.7). Indexes are sorted by stable index id so the descriptor
+// is deterministic regardless of registration order. Source field names are
+// recorded as non-authoritative diagnostics.
 func (s *Store) buildDescriptor(tp *typePlan) *IndexDescriptor {
 	descs := make([]IndexDesc, 0, len(tp.globals)+len(tp.scopeds))
 	for _, gi := range tp.globals {
 		descs = append(descs, IndexDesc{
+			Index:      gi.id,
 			OrderField: gi.field,
 			OrderType:  encodingClass(gi.kind),
 		})
 	}
 	for _, si := range tp.scopeds {
 		descs = append(descs, IndexDesc{
+			Index:      si.id,
 			Scoped:     true,
 			ScopeField: si.scopeField,
 			ScopeType:  encodingClass(si.scopeKind),
@@ -70,58 +70,37 @@ func (s *Store) buildDescriptor(tp *typePlan) *IndexDescriptor {
 			OrderType:  encodingClass(si.orderKind),
 		})
 	}
-	sort.Slice(descs, func(i, j int) bool { return indexIdentity(descs[i]) < indexIdentity(descs[j]) })
-	return &IndexDescriptor{Version: descriptorVersion, TypeID: tp.typeName, Indexes: descs}
+	sort.Slice(descs, func(i, j int) bool { return descs[i].Index < descs[j].Index })
+	return &IndexDescriptor{Version: descriptorVersion, TypeID: tp.tid, GoType: tp.goType, Indexes: descs}
 }
 
 // SyncIndexes writes the current registered indexes of the type identified by
-// typeID (the fully-qualified name reported in IndexChange.TypeID) as its new
-// baseline descriptor (SPEC §7.7). It manages its own transaction. The
-// application calls it once that type's definitions are accepted: on first run,
-// or after reconciling its data with Reindex. Accepting a baseline is per-type
-// and pairs with Reindex; do not sync a type whose data you have not reconciled.
-// typeID MUST name a registered type.
+// typeID (the stable type id reported in IndexChange.TypeID) as its new baseline
+// descriptor (SPEC §7.7). It manages its own transaction. The application calls
+// it once that type's definitions are accepted: on first run, or after
+// reconciling its data with Reindex. Accepting a baseline is per-type and pairs
+// with Reindex; do not sync a type whose data you have not reconciled. typeID MUST
+// name a registered type.
 func SyncIndexes(ctx context.Context, s *Store, db kv.Database, typeID string) error {
 	tp := s.planByTypeID(typeID)
 	if tp == nil {
-		return fmt.Errorf("kvgobs: SyncIndexes: unknown type %q", typeID)
+		return fmt.Errorf("kvgobs: SyncIndexes: unknown type id %q", typeID)
 	}
 	return kvutil.WithReadWriter(ctx, db, func(ctx context.Context, rw kv.ReadWriter) error {
 		return s.syncOne(ctx, rw, tp)
 	})
 }
 
-// planByTypeID returns the plan whose fully-qualified type name equals typeID
-// (the value carried in IndexChange.TypeID), or nil if no such type is
-// registered.
+// planByTypeID returns the plan with the given stable type id, or nil if no such
+// type is registered.
 func (s *Store) planByTypeID(typeID string) *typePlan {
-	for _, tp := range s.plans {
-		if tp.typeName == typeID {
-			return tp
-		}
-	}
-	return nil
-}
-
-// SyncIndexesAll writes the baseline descriptor for every registered type in one
-// transaction, the whole-store convenience (SPEC §7.7). Prefer per-type
-// SyncIndexes when only some types have been reconciled, so an un-reconciled
-// type is not wrongly recorded as in sync.
-func SyncIndexesAll(ctx context.Context, s *Store, db kv.Database) error {
-	return kvutil.WithReadWriter(ctx, db, func(ctx context.Context, rw kv.ReadWriter) error {
-		for _, tp := range s.plans {
-			if err := s.syncOne(ctx, rw, tp); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	return s.byTID[typeID]
 }
 
 // syncOne writes one type's baseline descriptor.
 func (s *Store) syncOne(ctx context.Context, rw kv.ReadWriter, tp *typePlan) error {
 	if err := s.putDescriptor(ctx, rw, tp.tid, s.buildDescriptor(tp)); err != nil {
-		return fmt.Errorf("kvgobs: sync descriptor for %s: %w", tp.typeName, err)
+		return fmt.Errorf("kvgobs: sync descriptor for type id %q: %w", tp.tid, err)
 	}
 	return nil
 }
@@ -141,7 +120,7 @@ func CheckIndexes(ctx context.Context, s *Store, db kv.Database) ([]IndexChange,
 	registered := make(map[string]bool, len(s.plans))
 	for _, tp := range s.plans {
 		registered[tp.tid] = true
-		changes = append(changes, diffDescriptors(tp.typeName, stored[tp.tid], s.buildDescriptor(tp))...)
+		changes = append(changes, diffDescriptors(tp.tid, stored[tp.tid], s.buildDescriptor(tp))...)
 	}
 	// Descriptors whose whole type is no longer registered: every index removed.
 	for tid, st := range stored {
@@ -150,9 +129,9 @@ func CheckIndexes(ctx context.Context, s *Store, db kv.Database) ([]IndexChange,
 		}
 		for _, d := range st.Indexes {
 			changes = append(changes, IndexChange{
-				TypeID: st.TypeID,
+				TypeID: tid,
 				Kind:   IndexRemoved,
-				Index:  indexIdentity(d),
+				Index:  d.Index,
 				Detail: "type no longer registered",
 			})
 		}
@@ -171,7 +150,7 @@ func CheckIndexes(ctx context.Context, s *Store, db kv.Database) ([]IndexChange,
 }
 
 // readDescriptors reads every persisted descriptor under the meta prefix, keyed
-// by encoded type id. AscendGob reuses its value, so each descriptor (and its
+// by stable type id. AscendGob reuses its value, so each descriptor (and its
 // Indexes slice) is copied out.
 func (s *Store) readDescriptors(ctx context.Context, db kv.Database) (map[string]*IndexDescriptor, error) {
 	out := map[string]*IndexDescriptor{}
@@ -195,16 +174,16 @@ func (s *Store) readDescriptors(ctx context.Context, db kv.Database) (map[string
 
 // diffDescriptors computes the changes between a stored descriptor (nil if the
 // type has none yet) and the freshly-built registered descriptor for one type
-// (SPEC §7.7). A same-identity index whose descriptor differs (only its encoding
-// class can) is IndexChanged.
-func diffDescriptors(typeName string, stored, reg *IndexDescriptor) []IndexChange {
+// (SPEC §7.7). Indexes match by stable id; a matched pair whose encoding class
+// differs is IndexChanged (a source-field rename alone is not a change).
+func diffDescriptors(typeID string, stored, reg *IndexDescriptor) []IndexChange {
 	var changes []IndexChange
 	if stored == nil {
 		for _, d := range reg.Indexes {
 			changes = append(changes, IndexChange{
-				TypeID: typeName,
+				TypeID: typeID,
 				Kind:   IndexAdded,
-				Index:  indexIdentity(d),
+				Index:  d.Index,
 				Detail: "no stored descriptor; index is new",
 			})
 		}
@@ -213,29 +192,27 @@ func diffDescriptors(typeName string, stored, reg *IndexDescriptor) []IndexChang
 
 	storedByID := make(map[string]IndexDesc, len(stored.Indexes))
 	for _, d := range stored.Indexes {
-		storedByID[indexIdentity(d)] = d
+		storedByID[d.Index] = d
 	}
 	regByID := make(map[string]IndexDesc, len(reg.Indexes))
 	for _, d := range reg.Indexes {
-		id := indexIdentity(d)
-		regByID[id] = d
-		sd, ok := storedByID[id]
+		regByID[d.Index] = d
+		sd, ok := storedByID[d.Index]
 		switch {
 		case !ok:
-			changes = append(changes, IndexChange{TypeID: typeName, Kind: IndexAdded, Index: id, Detail: "index added"})
-		case sd != d:
+			changes = append(changes, IndexChange{TypeID: typeID, Kind: IndexAdded, Index: d.Index, Detail: "index added"})
+		case !sameEncoding(sd, d):
 			changes = append(changes, IndexChange{
-				TypeID: typeName,
+				TypeID: typeID,
 				Kind:   IndexChanged,
-				Index:  id,
+				Index:  d.Index,
 				Detail: fmt.Sprintf("encoding class changed: stored %s, now %s", descTypes(sd), descTypes(d)),
 			})
 		}
 	}
 	for _, d := range stored.Indexes {
-		id := indexIdentity(d)
-		if _, ok := regByID[id]; !ok {
-			changes = append(changes, IndexChange{TypeID: typeName, Kind: IndexRemoved, Index: id, Detail: "index no longer registered"})
+		if _, ok := regByID[d.Index]; !ok {
+			changes = append(changes, IndexChange{TypeID: typeID, Kind: IndexRemoved, Index: d.Index, Detail: "index no longer registered"})
 		}
 	}
 	return changes

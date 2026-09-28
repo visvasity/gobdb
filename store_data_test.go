@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"reflect"
 	"testing"
 	"time"
 
@@ -18,9 +17,10 @@ import (
 func indexedStore(t *testing.T) *Store {
 	t.Helper()
 	s, err := New("app",
-		WithIndexField[planObj]("Name"),
-		WithIndexField[planObj]("Seq"),
-		WithScopedIndexField[planObj]("AccountID", "CreatedAt"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithIndexField[planObj]("by_seq", "Seq"),
+		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -87,9 +87,9 @@ func TestOverwriteRemovesStaleIndexEntries(t *testing.T) {
 	checkConsistency[planObj](t, s, db)
 
 	// The exact old index keys, which must disappear after the overwrite.
-	oldGlobalName := s.globalIndexKey(tid, "Name", encodeString("old"), "k")
-	oldGlobalSeq := s.globalIndexKey(tid, "Seq", encodeInt64(1), "k")
-	oldScoped := s.scopedIndexKey(tid, "AccountID~CreatedAt", encodeString("acctA"), encodeInt64(time.Unix(100, 0).UnixNano()), "k")
+	oldGlobalName := s.globalIndexKey(tid, "by_name", encodeString("old"), "k")
+	oldGlobalSeq := s.globalIndexKey(tid, "by_seq", encodeInt64(1), "k")
+	oldScoped := s.scopedIndexKey(tid, "by_acct_created", encodeString("acctA"), encodeInt64(time.Unix(100, 0).UnixNano()), "k")
 	for _, k := range []string{oldGlobalName, oldGlobalSeq, oldScoped} {
 		if !rawKeyExists(t, db, k) {
 			t.Fatalf("precondition: old index key %q should exist", k)
@@ -104,9 +104,9 @@ func TestOverwriteRemovesStaleIndexEntries(t *testing.T) {
 			t.Errorf("stale index key %q still present after overwrite", k)
 		}
 	}
-	newGlobalName := s.globalIndexKey(tid, "Name", encodeString("new"), "k")
-	newGlobalSeq := s.globalIndexKey(tid, "Seq", encodeInt64(2), "k")
-	newScoped := s.scopedIndexKey(tid, "AccountID~CreatedAt", encodeString("acctB"), encodeInt64(time.Unix(200, 0).UnixNano()), "k")
+	newGlobalName := s.globalIndexKey(tid, "by_name", encodeString("new"), "k")
+	newGlobalSeq := s.globalIndexKey(tid, "by_seq", encodeInt64(2), "k")
+	newScoped := s.scopedIndexKey(tid, "by_acct_created", encodeString("acctB"), encodeInt64(time.Unix(200, 0).UnixNano()), "k")
 	for _, k := range []string{newGlobalName, newGlobalSeq, newScoped} {
 		if !rawKeyExists(t, db, k) {
 			t.Errorf("new index key %q missing after overwrite", k)
@@ -127,10 +127,10 @@ func TestOverwriteUnchangedFieldKeepsEntry(t *testing.T) {
 	// Change only Seq; Name and the scoped fields are unchanged.
 	setObj(t, db, s, "k", &planObj{AccountID: "a", CreatedAt: time.Unix(1, 0), Seq: 9, Name: "same"})
 
-	if !rawKeyExists(t, db, s.globalIndexKey(tid, "Name", encodeString("same"), "k")) {
+	if !rawKeyExists(t, db, s.globalIndexKey(tid, "by_name", encodeString("same"), "k")) {
 		t.Error("unchanged Name index entry should still exist")
 	}
-	if rawKeyExists(t, db, s.globalIndexKey(tid, "Seq", encodeInt64(5), "k")) {
+	if rawKeyExists(t, db, s.globalIndexKey(tid, "by_seq", encodeInt64(5), "k")) {
 		t.Error("stale Seq=5 index entry should be gone")
 	}
 	checkConsistency[planObj](t, s, db)
@@ -154,7 +154,7 @@ func TestDeleteRemovesEverything(t *testing.T) {
 	if rawKeyExists(t, db, s.manifestKey(tid, "k")) {
 		t.Error("manifest still present after delete")
 	}
-	if rawKeyExists(t, db, s.globalIndexKey(tid, "Name", encodeString("n"), "k")) {
+	if rawKeyExists(t, db, s.globalIndexKey(tid, "by_name", encodeString("n"), "k")) {
 		t.Error("index entry still present after delete")
 	}
 	withR(t, db, func(ctx context.Context, r kv.Reader) error {
@@ -237,22 +237,26 @@ func TestKeyWithPlusByte(t *testing.T) {
 	}
 }
 
-// TestUnindexedTypeStores checks a type with no registered index still stores,
-// reads, and deletes (SPEC goal 1). The manifest is written empty so Delete
-// works, and no index entries are produced.
-func TestUnindexedTypeStores(t *testing.T) {
-	type plain struct {
-		V int
-		S string
-	}
+// plain is a registered type with no indexes.
+type plain struct {
+	V int
+	S string
+}
+
+// TestRegisteredUnindexedTypeStores checks a type registered with WithType but
+// with no index fields still stores, reads, and deletes (SPEC §3.2). The manifest
+// is written empty so Delete works, and no index entries are produced.
+func TestRegisteredUnindexedTypeStores(t *testing.T) {
 	db := newTestDB()
-	s, err := New("app", WithIndexField[planObj]("Name")) // planObj registered, plain not
+	s, err := New("app",
+		WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"),
+		WithType[plain]("plain"), // registered, no indexes
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	setPlain := &plain{V: 42, S: "hi"}
 	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
-		return Set(ctx, s, rw, "p1", setPlain)
+		return Set(ctx, s, rw, "p1", &plain{V: 42, S: "hi"})
 	})
 	withR(t, db, func(ctx context.Context, r kv.Reader) error {
 		got, err := Get[plain](ctx, s, r, "p1")
@@ -263,10 +267,7 @@ func TestUnindexedTypeStores(t *testing.T) {
 	})
 	// A manifest was written even though there are no index entries, so Delete
 	// can tell the object exists.
-	tid, tp := s.typeInfo(reflect.TypeFor[plain]())
-	if tp != nil {
-		t.Error("plain type should have no index plan")
-	}
+	tid := s.planByTypeID("plain").tid
 	if !rawKeyExists(t, db, s.manifestKey(tid, "p1")) {
 		t.Error("expected an (empty) manifest for the unindexed object")
 	}
@@ -276,6 +277,26 @@ func TestUnindexedTypeStores(t *testing.T) {
 	if rawKeyExists(t, db, s.primaryKey(tid, "p1")) {
 		t.Error("primary still present after delete of unindexed object")
 	}
+}
+
+// TestUnregisteredTypeErrors checks that Set/Get/Delete on a type not registered
+// with WithType report ErrUnregisteredType (SPEC §3.2, §7.2).
+func TestUnregisteredTypeErrors(t *testing.T) {
+	type ghost struct{ X int }
+	db := newTestDB()
+	s := indexedStore(t) // registers planObj only
+	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
+		if err := Set(ctx, s, rw, "g1", &ghost{X: 1}); !errors.Is(err, ErrUnregisteredType) {
+			t.Errorf("Set unregistered = %v, want ErrUnregisteredType", err)
+		}
+		if err := Delete[ghost](ctx, s, rw, "g1"); !errors.Is(err, ErrUnregisteredType) {
+			t.Errorf("Delete unregistered = %v, want ErrUnregisteredType", err)
+		}
+		if _, err := Get[ghost](ctx, s, rw, "g1"); !errors.Is(err, ErrUnregisteredType) {
+			t.Errorf("Get unregistered = %v, want ErrUnregisteredType", err)
+		}
+		return nil
+	})
 }
 
 // TestSetNilValue checks a nil value pointer is rejected.

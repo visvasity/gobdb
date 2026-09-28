@@ -4,7 +4,6 @@ package kvgobs
 
 import (
 	"math"
-	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -127,37 +126,5 @@ func TestStringOrderPreserving(t *testing.T) {
 func TestEncodeBytesEmpty(t *testing.T) {
 	if got := encodeBytes(nil); got != "" {
 		t.Errorf("encodeBytes(nil) = %q, want empty", got)
-	}
-}
-
-type tidSample struct{ X int }
-
-// TestTypeIDRoundTrip asserts <tid> recovers the package path, is "/"-free, and
-// contains no "." except the single separator (SPEC §9.2).
-func TestTypeIDRoundTrip(t *testing.T) {
-	rt := reflect.TypeFor[tidSample]()
-	tid := encodeTypeID(rt)
-	if strings.ContainsRune(tid, '/') {
-		t.Errorf("tid %q contains '/'", tid)
-	}
-	if n := strings.Count(tid, "."); n != 1 {
-		t.Errorf("tid %q has %d '.' separators, want exactly 1", tid, n)
-	}
-	pkg, name, err := decodeTypeID(tid)
-	if err != nil {
-		t.Fatalf("decodeTypeID(%q) error: %v", tid, err)
-	}
-	if pkg != rt.PkgPath() {
-		t.Errorf("recovered pkg %q, want %q", pkg, rt.PkgPath())
-	}
-	if name != rt.Name() {
-		t.Errorf("recovered name %q, want %q", name, rt.Name())
-	}
-}
-
-// TestDecodeTypeIDMalformed rejects a tid with no separator.
-func TestDecodeTypeIDMalformed(t *testing.T) {
-	if _, _, err := decodeTypeID("no-dot-here"); err == nil {
-		t.Errorf("decodeTypeID of a tid without '.' should fail")
 	}
 }

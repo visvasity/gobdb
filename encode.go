@@ -5,9 +5,7 @@ package kvgobs
 import (
 	"encoding/base64"
 	"encoding/binary"
-	"fmt"
 	"reflect"
-	"strings"
 )
 
 // opAlphabet is the order-preserving base64 alphabet (SPEC §9.1): 64 symbols in
@@ -53,31 +51,9 @@ func encodeString(s string) string {
 	return encodeBytes([]byte(s))
 }
 
-// encodeTypeID returns the reversible, "/"-free <tid> key segment for t:
-// base64url(PkgPath) + "." + Name() using RawURLEncoding (SPEC §9.2). Because
-// base64url emits no ".", the first "." unambiguously separates the encoded
-// package path from the verbatim type name, so the package path is recoverable.
-func encodeTypeID(t reflect.Type) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(t.PkgPath())) + "." + t.Name()
-}
-
-// decodeTypeID inverts encodeTypeID, recovering the package path and type name
-// from a <tid> segment (SPEC §9.2). It is the round-trip witness used in tests
-// and by tooling; the data plane never needs it.
-func decodeTypeID(tid string) (pkgPath, name string, err error) {
-	i := strings.IndexByte(tid, '.')
-	if i < 0 {
-		return "", "", fmt.Errorf("kvgobs: malformed type id %q: missing '.'", tid)
-	}
-	pp, err := base64.RawURLEncoding.DecodeString(tid[:i])
-	if err != nil {
-		return "", "", fmt.Errorf("kvgobs: malformed type id %q: %w", tid, err)
-	}
-	return string(pp), tid[i+1:], nil
-}
-
-// typeName returns the fully-qualified Go type name (PkgPath + "." + Name) used
-// as the human-readable identity in an IndexDescriptor (SPEC §2, §8).
+// typeName returns the fully-qualified Go type name (PkgPath + "." + Name), used
+// as a non-authoritative diagnostic in a plan and an IndexDescriptor (SPEC §2,
+// §8).
 func typeName(t reflect.Type) string {
 	return t.PkgPath() + "." + t.Name()
 }

@@ -5,10 +5,17 @@
 // designated struct fields automatically. See SPEC.md for the normative
 // specification.
 //
+// On-disk identity is decoupled from Go identifiers: a registered type carries a
+// caller-assigned stable type id, and each index a caller-assigned stable index
+// id. The Go package path, type name, and field names are used only at
+// registration time (via reflection, to extract and encode values) and never
+// appear in keys — so renaming a type or field, or moving a package, does not
+// change the stored layout (SPEC §4, §9).
+//
 // This file defines the public configuration surface: the Store, its
-// construction via New and the WithIndexField/WithScopedIndexField options, the
-// sentinel errors, and the persisted-metadata types used by the maintenance
-// plane. The reflection-driven index plan lives in plan.go and the
+// construction via New and the WithType/WithIndexField/WithScopedIndexField
+// options, the sentinel errors, and the persisted-metadata types used by the
+// maintenance plane. The reflection-driven index plan lives in plan.go and the
 // order-preserving encodings live in encode.go.
 package kvgobs
 
@@ -29,6 +36,9 @@ var (
 	// the scan's F/S type parameters did not match the registered field types
 	// (SPEC §7.5, §7.6).
 	ErrUnknownIndex = errors.New("kvgobs: unknown index")
+	// ErrUnregisteredType indicates a data-plane operation named a type that was
+	// not registered with WithType (SPEC §3.2, §7.2).
+	ErrUnregisteredType = errors.New("kvgobs: unregistered type")
 )
 
 // Store is configuration only: a single keyspace plus the reflection-derived
@@ -41,21 +51,26 @@ type Store struct {
 	// plans holds the per-type index plan, keyed by the reflect.Type of T. It is
 	// populated entirely by New and never mutated afterward.
 	plans map[reflect.Type]*typePlan
+	// byTID indexes the same plans by their stable type id, for lookups by the
+	// type id string carried in IndexChange.TypeID and taken by the maintenance
+	// plane, and to detect duplicate type ids.
+	byTID map[string]*typePlan
 }
 
 // Option configures a Store at construction. An Option that reports an error
-// causes New to panic, because a bad index registration is a programmer error
-// (SPEC §7.1, §8).
+// makes New return that error (SPEC §7.1, §8).
 type Option func(*Store) error
 
 // New builds a Store under the single keyspace (an exclusive key prefix; any
 // trailing "/" is ignored). It performs no I/O.
 //
 // New returns a non-nil error (and a nil *Store) on any configuration error: an
-// empty keyspace, a type that is not a struct, an unknown or unexported field, a
-// field whose type is not one of the indexable types (SPEC §5), or a duplicate
-// index registration (SPEC §7.1). Because misconfiguration is a programmer error
-// surfaced at startup, callers should treat a New error as fatal.
+// empty keyspace, an invalid or duplicate type/index id, a non-struct type, an
+// index registered for a type not first registered with WithType, an unknown or
+// unexported field, a field whose type is not one of the indexable types (SPEC
+// §5), or a duplicate index registration (SPEC §7.1). Because misconfiguration is
+// a programmer error surfaced at startup, callers should treat a New error as
+// fatal.
 func New(keyspace string, opts ...Option) (*Store, error) {
 	if keyspace == "" {
 		return nil, fmt.Errorf("kvgobs: keyspace cannot be empty")
@@ -63,6 +78,7 @@ func New(keyspace string, opts ...Option) (*Store, error) {
 	s := &Store{
 		keyspace: strings.TrimSuffix(keyspace, "/"),
 		plans:    make(map[reflect.Type]*typePlan),
+		byTID:    make(map[string]*typePlan),
 	}
 	for _, o := range opts {
 		if err := o(s); err != nil {
@@ -72,68 +88,93 @@ func New(keyspace string, opts ...Option) (*Store, error) {
 	return s, nil
 }
 
-// WithIndexField registers a global index on field (of type T): objects of T are
-// ordered by field across the whole type. The field MUST be an exported struct
-// field whose type is string, an int/uint kind, or time.Time (SPEC §5, §7.1).
-func WithIndexField[T any](field string) Option {
+// WithType registers the Go type T under the stable type id typeID, the on-disk
+// namespace for all of T's records (SPEC §4, §9). typeID MUST be non-empty and
+// key-safe (see validateID) and unique within the Store; it is chosen by the
+// caller and does not derive from T's package path or name, so refactoring those
+// never changes the stored layout. A type must be registered with WithType before
+// any WithIndexField/WithScopedIndexField for it, and every type stored via
+// Set/Get/Delete MUST be registered here — an unregistered type fails those calls
+// with ErrUnregisteredType (SPEC §3.2). A registered type with no index fields is
+// still fully storable (primary + empty manifest, no indexes).
+func WithType[T any](typeID string) Option {
 	return func(s *Store) error {
-		tp, err := s.planFor(reflect.TypeFor[T]())
-		if err != nil {
-			return err
-		}
-		gi, err := tp.resolveGlobal(field)
-		if err != nil {
-			return err
-		}
-		if _, dup := tp.globals[field]; dup {
-			return fmt.Errorf("duplicate global index on %s.%s", tp.typeName, field)
-		}
-		tp.globals[field] = gi
-		return nil
+		_, err := s.registerType(reflect.TypeFor[T](), typeID)
+		return err
 	}
 }
 
-// WithScopedIndexField registers an account-scoped index (of type T): within
-// each value of scopeField, objects are ordered by orderField. Both fields MUST
-// be exported struct fields whose types are indexable (SPEC §5, §7.1).
+// WithIndexField registers a global index (of type T) under the stable index id
+// indexID, sourced from the exported struct field named field: objects of T are
+// ordered by that field's value across the whole type. indexID MUST be key-safe
+// and unique within T; field MUST be an exported field whose type is string, an
+// int/uint kind, or time.Time (SPEC §5, §7.1). T must already be registered with
+// WithType.
+func WithIndexField[T any](indexID, field string) Option {
+	return func(s *Store) error {
+		tp, err := s.registeredPlan(reflect.TypeFor[T]())
+		if err != nil {
+			return err
+		}
+		if err := validateID("index", indexID); err != nil {
+			return err
+		}
+		gi, err := tp.resolveGlobal(indexID, field)
+		if err != nil {
+			return err
+		}
+		return tp.addGlobal(gi)
+	}
+}
+
+// WithScopedIndexField registers an account-scoped index (of type T) under the
+// stable index id indexID: within each value of scopeField, objects are ordered
+// by orderField. indexID MUST be key-safe and unique within T; both fields MUST
+// be exported fields whose types are indexable (SPEC §5, §7.1). T must already be
+// registered with WithType.
 //
 // A scoped index does not provide a global order, so a global index and a scoped
-// index over the same order field are distinct indexes (SPEC §3.3).
-func WithScopedIndexField[T any](scopeField, orderField string) Option {
+// index over the same order field are distinct indexes with distinct ids (SPEC
+// §3.3).
+func WithScopedIndexField[T any](indexID, scopeField, orderField string) Option {
 	return func(s *Store) error {
-		tp, err := s.planFor(reflect.TypeFor[T]())
+		tp, err := s.registeredPlan(reflect.TypeFor[T]())
 		if err != nil {
 			return err
 		}
-		si, err := tp.resolveScoped(scopeField, orderField)
+		if err := validateID("index", indexID); err != nil {
+			return err
+		}
+		si, err := tp.resolveScoped(indexID, scopeField, orderField)
 		if err != nil {
 			return err
 		}
-		if _, dup := tp.scopeds[si.name]; dup {
-			return fmt.Errorf("duplicate scoped index %s on %s", si.name, tp.typeName)
-		}
-		tp.scopeds[si.name] = si
-		return nil
+		return tp.addScoped(si)
 	}
 }
 
 // IndexDescriptor is the persisted description of a type's registered indexes,
-// used to detect index evolution across an upgrade (SPEC §7.7, §8).
+// used to detect index evolution across an upgrade (SPEC §7.7, §8). It is keyed
+// on disk by the stable type id.
 type IndexDescriptor struct {
 	Version int         // descriptor format version (starts at 1)
-	TypeID  string      // fully-qualified Go type name (PkgPath + "." + Name)
-	Indexes []IndexDesc // canonical (sorted) list
+	TypeID  string      // stable type id (the on-disk namespace)
+	GoType  string      // current Go type name, non-authoritative diagnostic
+	Indexes []IndexDesc // canonical (sorted by index id) list
 }
 
-// IndexDesc describes one registered index (SPEC §8). The type fields record the
-// encoding class ("string", "int", "uint", or "time"), not the concrete Go type,
-// so a pure width promotion (e.g. int32 -> int64) is not seen as a change and
-// needs no reindex (SPEC §7.7).
+// IndexDesc describes one registered index (SPEC §8). Its identity is the stable
+// Index id. The type fields record the encoding class ("string", "int", "uint",
+// or "time"), not the concrete Go type, so a pure width promotion (e.g. int32 ->
+// int64) is not seen as a change and needs no reindex (SPEC §7.7). The *Field
+// names are non-authoritative diagnostics: renaming a source field (same value,
+// same encoding class) is not a change.
 type IndexDesc struct {
+	Index      string // stable index id (identity)
 	Scoped     bool
-	ScopeField string // "" for a global index
+	ScopeField string // Go source field name, diagnostic ("" for a global index)
 	ScopeType  string // encoding class of the scope field: "string"|"int"|"uint"|"time"
-	OrderField string
+	OrderField string // Go source field name, diagnostic
 	OrderType  string // encoding class of the order field: "string"|"int"|"uint"|"time"
 }
 
@@ -147,16 +188,16 @@ const (
 	// IndexRemoved marks an index present in the stored descriptor but no longer
 	// registered.
 	IndexRemoved
-	// IndexChanged marks an index of the same identity whose field type (and thus
-	// encoding) changed and must be rebuilt.
+	// IndexChanged marks an index of the same id whose encoding class changed and
+	// must be rebuilt.
 	IndexChanged
 )
 
 // IndexChange is one difference between the registered and persisted indexes of
 // a type (SPEC §7.7, §8).
 type IndexChange struct {
-	TypeID string
+	TypeID string // stable type id (as taken by Reindex/SyncIndexes)
 	Kind   IndexChangeKind
-	Index  string // "created" (global) or "AccountID~CreatedAt" (scoped)
+	Index  string // stable index id
 	Detail string // human-readable description
 }

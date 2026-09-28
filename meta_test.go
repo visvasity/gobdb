@@ -4,7 +4,6 @@ package kvgobs
 
 import (
 	"context"
-	"reflect"
 	"testing"
 
 	"github.com/visvasity/kv"
@@ -16,9 +15,15 @@ type acctObj struct {
 	Rank  int32
 }
 
-// typeIDOf returns the fully-qualified name kvgobs reports in IndexChange.TypeID
-// for T, the argument SyncIndexes/Reindex take.
-func typeIDOf[T any]() string { return typeName(reflect.TypeFor[T]()) }
+// syncTypes accepts the current baseline for each given type id, failing on error.
+func syncTypes(t *testing.T, db kv.Database, s *Store, tids ...string) {
+	t.Helper()
+	for _, tid := range tids {
+		if err := SyncIndexes(context.Background(), s, db, tid); err != nil {
+			t.Fatalf("SyncIndexes(%q): %v", tid, err)
+		}
+	}
+}
 
 // checkIndexes runs CheckIndexes and fails on error.
 func checkIndexes(t *testing.T, db kv.Database, s *Store) []IndexChange {
@@ -30,32 +35,47 @@ func checkIndexes(t *testing.T, db kv.Database, s *Store) []IndexChange {
 	return changes
 }
 
-// TestBuildDescriptorCanonical checks the built descriptor is sorted by identity
+// putDesc writes a synthetic prior descriptor for type id tid, to simulate an
+// earlier baseline.
+func putDesc(t *testing.T, db kv.Database, s *Store, tid string, indexes ...IndexDesc) {
+	t.Helper()
+	d := &IndexDescriptor{Version: descriptorVersion, TypeID: tid, Indexes: indexes}
+	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
+		return s.putDescriptor(ctx, rw, tid, d)
+	})
+}
+
+// TestBuildDescriptorCanonical checks the built descriptor is sorted by index id
 // regardless of registration order (SPEC §7.7).
 func TestBuildDescriptorCanonical(t *testing.T) {
 	s1, _ := New("app",
-		WithIndexField[planObj]("Seq"),
-		WithIndexField[planObj]("Name"),
-		WithScopedIndexField[planObj]("AccountID", "CreatedAt"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_seq", "Seq"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	s2, _ := New("app",
-		WithScopedIndexField[planObj]("AccountID", "CreatedAt"),
-		WithIndexField[planObj]("Name"),
-		WithIndexField[planObj]("Seq"),
+		WithType[planObj]("obj"),
+		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithIndexField[planObj]("by_seq", "Seq"),
 	)
-	d1 := s1.buildDescriptor(s1.plans[reflect.TypeFor[planObj]()])
-	d2 := s2.buildDescriptor(s2.plans[reflect.TypeFor[planObj]()])
-	if !reflect.DeepEqual(d1, d2) {
-		t.Errorf("descriptor not canonical:\n d1=%+v\n d2=%+v", d1, d2)
+	d1 := s1.buildDescriptor(s1.planByTypeID("obj"))
+	d2 := s2.buildDescriptor(s2.planByTypeID("obj"))
+	if len(d1.Indexes) != 3 {
+		t.Fatalf("indexes = %d, want 3", len(d1.Indexes))
 	}
-	// Expected sorted identities: AccountID~CreatedAt, Name, Seq.
-	want := []string{"AccountID~CreatedAt", "Name", "Seq"}
 	var got []string
 	for _, d := range d1.Indexes {
-		got = append(got, indexIdentity(d))
+		got = append(got, d.Index)
 	}
-	if !equalSlice(got, want) {
-		t.Errorf("identities = %v, want %v", got, want)
+	if want := []string{"by_acct_created", "by_name", "by_seq"}; !equalSlice(got, want) {
+		t.Errorf("index ids = %v, want %v (sorted)", got, want)
+	}
+	for i := range d1.Indexes {
+		if d1.Indexes[i] != d2.Indexes[i] {
+			t.Errorf("descriptor not canonical at %d: %+v vs %+v", i, d1.Indexes[i], d2.Indexes[i])
+		}
 	}
 }
 
@@ -72,6 +92,9 @@ func TestCheckFirstRun(t *testing.T) {
 		if c.Kind != IndexAdded {
 			t.Errorf("change %+v: kind = %v, want IndexAdded", c, c.Kind)
 		}
+		if c.TypeID != "obj" {
+			t.Errorf("change TypeID = %q, want obj", c.TypeID)
+		}
 	}
 }
 
@@ -80,7 +103,7 @@ func TestCheckFirstRun(t *testing.T) {
 func TestSyncThenCheckClean(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
-	if err := SyncIndexes(context.Background(), s, db, typeIDOf[planObj]()); err != nil {
+	if err := SyncIndexes(context.Background(), s, db, "obj"); err != nil {
 		t.Fatalf("SyncIndexes: %v", err)
 	}
 	if changes := checkIndexes(t, db, s); len(changes) != 0 {
@@ -92,18 +115,18 @@ func TestSyncThenCheckClean(t *testing.T) {
 // is reported IndexAdded (SPEC §7.7).
 func TestCheckDetectsAddedIndex(t *testing.T) {
 	db := newTestDB()
-	base, _ := New("app", WithIndexField[planObj]("Name"))
-	if err := SyncIndexes(context.Background(), base, db, typeIDOf[planObj]()); err != nil {
+	base, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
+	if err := SyncIndexes(context.Background(), base, db, "obj"); err != nil {
 		t.Fatal(err)
 	}
-	// A later build adds a scoped index.
 	extended, _ := New("app",
-		WithIndexField[planObj]("Name"),
-		WithScopedIndexField[planObj]("AccountID", "CreatedAt"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	changes := checkIndexes(t, db, extended)
-	if len(changes) != 1 || changes[0].Kind != IndexAdded || changes[0].Index != "AccountID~CreatedAt" {
-		t.Fatalf("changes = %+v, want one IndexAdded for AccountID~CreatedAt", changes)
+	if len(changes) != 1 || changes[0].Kind != IndexAdded || changes[0].Index != "by_acct_created" {
+		t.Fatalf("changes = %+v, want one IndexAdded for by_acct_created", changes)
 	}
 }
 
@@ -112,63 +135,59 @@ func TestCheckDetectsAddedIndex(t *testing.T) {
 func TestCheckDetectsRemovedIndex(t *testing.T) {
 	db := newTestDB()
 	base, _ := New("app",
-		WithIndexField[planObj]("Name"),
-		WithIndexField[planObj]("Seq"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithIndexField[planObj]("by_seq", "Seq"),
 	)
-	if err := SyncIndexes(context.Background(), base, db, typeIDOf[planObj]()); err != nil {
+	if err := SyncIndexes(context.Background(), base, db, "obj"); err != nil {
 		t.Fatal(err)
 	}
-	reduced, _ := New("app", WithIndexField[planObj]("Name"))
+	reduced, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
 	changes := checkIndexes(t, db, reduced)
-	if len(changes) != 1 || changes[0].Kind != IndexRemoved || changes[0].Index != "Seq" {
-		t.Fatalf("changes = %+v, want one IndexRemoved for Seq", changes)
+	if len(changes) != 1 || changes[0].Kind != IndexRemoved || changes[0].Index != "by_seq" {
+		t.Fatalf("changes = %+v, want one IndexRemoved for by_seq", changes)
 	}
 }
 
-// TestCheckDetectsRetypedField checks that a same-identity index whose encoding
-// class changed is reported IndexChanged (SPEC §7.7). The prior baseline is
-// simulated by writing a descriptor with a different OrderType.
+// TestCheckDetectsRetypedField checks that a same-id index whose encoding class
+// changed is reported IndexChanged (SPEC §7.7).
 func TestCheckDetectsRetypedField(t *testing.T) {
 	db := newTestDB()
-	s, _ := New("app", WithIndexField[planObj]("Seq")) // Seq is int64 -> class "int"
-	tid := tidOf[planObj](s)
-
-	// Pretend Seq was previously a string index.
-	prior := &IndexDescriptor{
-		Version: descriptorVersion,
-		TypeID:  typeName(reflect.TypeFor[planObj]()),
-		Indexes: []IndexDesc{{OrderField: "Seq", OrderType: "string"}},
-	}
-	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
-		return s.putDescriptor(ctx, rw, tid, prior)
-	})
+	s, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_seq", "Seq")) // Seq int64 -> "int"
+	// Prior baseline recorded by_seq as a string index.
+	putDesc(t, db, s, "obj", IndexDesc{Index: "by_seq", OrderField: "Seq", OrderType: "string"})
 
 	changes := checkIndexes(t, db, s)
-	if len(changes) != 1 || changes[0].Kind != IndexChanged || changes[0].Index != "Seq" {
-		t.Fatalf("changes = %+v, want one IndexChanged for Seq", changes)
+	if len(changes) != 1 || changes[0].Kind != IndexChanged || changes[0].Index != "by_seq" {
+		t.Fatalf("changes = %+v, want one IndexChanged for by_seq", changes)
 	}
 }
 
-// TestCheckWidthPromotionIsNoChange is the payoff of the width-independence
-// design: a field promoted int32 -> int64 keeps encoding class "int", so no
-// change is reported and no reindex is needed (SPEC §7.7).
+// TestCheckWidthPromotionIsNoChange checks a field promoted int32 -> int64 keeps
+// encoding class "int", so no change is reported (SPEC §7.7).
 func TestCheckWidthPromotionIsNoChange(t *testing.T) {
 	db := newTestDB()
-	s, _ := New("app", WithIndexField[planObj]("Seq")) // int64 -> "int"
-	tid := tidOf[planObj](s)
-
+	s, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_seq", "Seq")) // int64 -> "int"
 	// Prior baseline recorded when Seq was int32 (still class "int").
-	prior := &IndexDescriptor{
-		Version: descriptorVersion,
-		TypeID:  typeName(reflect.TypeFor[planObj]()),
-		Indexes: []IndexDesc{{OrderField: "Seq", OrderType: "int"}},
-	}
-	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
-		return s.putDescriptor(ctx, rw, tid, prior)
-	})
+	putDesc(t, db, s, "obj", IndexDesc{Index: "by_seq", OrderField: "Seq", OrderType: "int"})
 
 	if changes := checkIndexes(t, db, s); len(changes) != 0 {
 		t.Errorf("width promotion reported changes = %v, want none", changes)
+	}
+}
+
+// TestCheckFieldRenameIsNoChange checks that renaming the source field (same
+// index id, same encoding class) is not reported as a change — the decoupling of
+// on-disk identity from Go field names (SPEC §7.7, §9).
+func TestCheckFieldRenameIsNoChange(t *testing.T) {
+	db := newTestDB()
+	s, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_seq", "Seq"))
+	// Prior baseline recorded the same index id sourced from a differently-named
+	// field of the same encoding class.
+	putDesc(t, db, s, "obj", IndexDesc{Index: "by_seq", OrderField: "OldSeqName", OrderType: "int"})
+
+	if changes := checkIndexes(t, db, s); len(changes) != 0 {
+		t.Errorf("field rename reported changes = %v, want none", changes)
 	}
 }
 
@@ -177,20 +196,20 @@ func TestCheckWidthPromotionIsNoChange(t *testing.T) {
 func TestCheckWholeTypeRemoved(t *testing.T) {
 	db := newTestDB()
 	both, _ := New("app",
-		WithIndexField[planObj]("Name"),
-		WithIndexField[acctObj]("Rank"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithType[acctObj]("acct"),
+		WithIndexField[acctObj]("by_rank", "Rank"),
 	)
-	if err := SyncIndexesAll(context.Background(), both, db); err != nil {
-		t.Fatal(err)
-	}
+	syncTypes(t, db, both, "obj", "acct")
 	// A later build no longer registers acctObj at all.
-	onlyPlan, _ := New("app", WithIndexField[planObj]("Name"))
+	onlyPlan, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
 	changes := checkIndexes(t, db, onlyPlan)
-	if len(changes) != 1 || changes[0].Kind != IndexRemoved || changes[0].Index != "Rank" {
-		t.Fatalf("changes = %+v, want one IndexRemoved for Rank (acctObj)", changes)
+	if len(changes) != 1 || changes[0].Kind != IndexRemoved || changes[0].Index != "by_rank" {
+		t.Fatalf("changes = %+v, want one IndexRemoved for by_rank", changes)
 	}
-	if changes[0].TypeID != typeName(reflect.TypeFor[acctObj]()) {
-		t.Errorf("removed change TypeID = %q, want acctObj", changes[0].TypeID)
+	if changes[0].TypeID != "acct" {
+		t.Errorf("removed change TypeID = %q, want acct", changes[0].TypeID)
 	}
 }
 
@@ -200,7 +219,6 @@ func TestCheckIsReadOnly(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
 	_ = checkIndexes(t, db, s)
-	// No descriptor should have been written.
 	stored, err := s.readDescriptors(context.Background(), db)
 	if err != nil {
 		t.Fatal(err)
@@ -216,27 +234,29 @@ func TestCheckIsReadOnly(t *testing.T) {
 func TestSyncIndexesPerTypeScoping(t *testing.T) {
 	db := newTestDB()
 	base, _ := New("app",
-		WithIndexField[planObj]("Name"),
-		WithIndexField[acctObj]("Rank"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithType[acctObj]("acct"),
+		WithIndexField[acctObj]("by_rank", "Rank"),
 	)
-	if err := SyncIndexesAll(context.Background(), base, db); err != nil {
-		t.Fatal(err)
-	}
+	syncTypes(t, db, base, "obj", "acct")
 	// A later build adds an index to BOTH types.
 	next, _ := New("app",
-		WithIndexField[planObj]("Name"),
-		WithIndexField[planObj]("Seq"),
-		WithIndexField[acctObj]("Rank"),
-		WithIndexField[acctObj]("Owner"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithIndexField[planObj]("by_seq", "Seq"),
+		WithType[acctObj]("acct"),
+		WithIndexField[acctObj]("by_rank", "Rank"),
+		WithIndexField[acctObj]("by_owner", "Owner"),
 	)
-	// Accept only planObj's new baseline.
-	if err := SyncIndexes(context.Background(), next, db, typeIDOf[planObj]()); err != nil {
+	// Accept only planObj's ("obj") new baseline.
+	if err := SyncIndexes(context.Background(), next, db, "obj"); err != nil {
 		t.Fatal(err)
 	}
-	// planObj is now in sync; acctObj's added index is still reported.
+	// obj is now in sync; acct's added index is still reported.
 	changes := checkIndexes(t, db, next)
-	if len(changes) != 1 || changes[0].TypeID != typeIDOf[acctObj]() || changes[0].Index != "Owner" {
-		t.Fatalf("changes = %+v, want only acctObj Owner still pending", changes)
+	if len(changes) != 1 || changes[0].TypeID != "acct" || changes[0].Index != "by_owner" {
+		t.Fatalf("changes = %+v, want only acct by_owner still pending", changes)
 	}
 }
 
@@ -244,22 +264,22 @@ func TestSyncIndexesPerTypeScoping(t *testing.T) {
 func TestSyncIndexesUnknownType(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
-	if err := SyncIndexes(context.Background(), s, db, "no/such.Type"); err == nil {
+	if err := SyncIndexes(context.Background(), s, db, "no_such_type"); err == nil {
 		t.Error("SyncIndexes of an unknown type id should fail")
 	}
 }
 
-// TestSyncMultipleTypes checks SyncIndexesAll writes a descriptor per registered
-// type (SPEC §7.7).
+// TestSyncMultipleTypes checks per-type SyncIndexes writes a descriptor per
+// registered type (SPEC §7.7).
 func TestSyncMultipleTypes(t *testing.T) {
 	db := newTestDB()
 	s, _ := New("app",
-		WithIndexField[planObj]("Name"),
-		WithIndexField[acctObj]("Rank"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithType[acctObj]("acct"),
+		WithIndexField[acctObj]("by_rank", "Rank"),
 	)
-	if err := SyncIndexesAll(context.Background(), s, db); err != nil {
-		t.Fatal(err)
-	}
+	syncTypes(t, db, s, "obj", "acct")
 	stored, err := s.readDescriptors(context.Background(), db)
 	if err != nil {
 		t.Fatal(err)

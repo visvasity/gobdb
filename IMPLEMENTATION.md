@@ -21,10 +21,10 @@ early and everything else builds on it. **Pagination is deferred** (SPEC §12).
 ```
 kvgobs/
   doc.go        // package documentation (SPEC in prose)
-  kvgobs.go     // Store, New, Option, WithIndexField, WithScopedIndexField,
+  kvgobs.go     // Store, New, Option, WithType, WithIndexField, WithScopedIndexField,
                 //   IndexDescriptor/IndexDesc/IndexChange/IndexChangeKind, errors
-  plan.go       // reflection: per-type index plan, field validation & extraction, type id
-  encode.go     // order-preserving base64 value encoder + reversible type-id encoder
+  plan.go       // reflection: per-type index plan, field validation & extraction, stable-id validation
+  encode.go     // order-preserving base64 value encoder (+ typeName diagnostic)
   keys.go       // key builders (primary, global index, scoped index, manifest, meta)
   records.go    // on-disk gob records: manifest ([]manifestEntry), descriptor
   store.go      // data plane: Set, Get, Delete
@@ -50,8 +50,8 @@ Everything under one keyspace `<ks>`, type-namespaced:
 | Class | Key | Value (gob) |
 |-------|-----|-------------|
 | primary | `<ks>/o/<tid>/<key>` | `T` |
-| global index | `<ks>/x/<tid>/<field>/<enc>+<key>` | `<key>` |
-| scoped index | `<ks>/s/<tid>/<scope>~<order>/<enc(sv)>+<enc(ov)>+<key>` | `<key>` |
+| global index | `<ks>/x/<tid>/<ix>/<enc>+<key>` | `<key>` |
+| scoped index | `<ks>/s/<tid>/<ix>/<enc(sv)>+<enc(ov)>+<key>` | `<key>` |
 | manifest | `<ks>/m/<tid>/<key>` | `[]manifestEntry` (compact components of the index keys this object occupies; SPEC §4 note 3) |
 | metadata | `<ks>/meta/<tid>` | `IndexDescriptor` |
 
@@ -92,18 +92,20 @@ directly.
   group, no `=`. Per type: unsigned ints → `uint64` big-endian → 11 fixed chars;
   signed ints → `int64` biased by `2^63` → 11 chars; `time.Time` → `UnixNano` as
   signed; `string` → raw bytes (any bytes) base64-encoded, variable length.
-- The **type-id** encoder (SPEC §9.2): `base64url(PkgPath) + "." + Name()`
-  (`RawURLEncoding`), plus its inverse (split on the first `.`, base64url-decode)
-  — verified round-trip, no `/`.
-- The `New` config path (build plan, return an error on misuse) lives here.
+- Stable-id validation (SPEC §9.2): type and index ids are caller-assigned,
+  key-safe strings (`[A-Za-z0-9_.-]`, no `/`, no `+`); there is no id derived from
+  Go identifiers.
+- The `New` config path (`WithType` + index options, build plan, return an error
+  on misuse) lives here.
 
 **Tests:** the base64 value encoder is order-preserving (`a < b ⇔ enc(a) <
 enc(b)`) across negatives, all int widths, time, and arbitrary string bytes
 (incl. NUL/control — strings carry any bytes); numeric encodings are exactly 11
 chars; the alphabet contains no `/`/`.`/`+`/space and the output never contains
-`+`; the type-id round-trips (recovers `PkgPath`) and is `/`-free; the plan is
-built correctly; unknown field, unsupported field type, and duplicate index
-registration each make `New` **return a non-nil error**.
+`+`; the plan is built correctly with stable ids; a non-key-safe or duplicate
+type/index id, an index before `WithType`, an unknown/unexported field, an
+unsupported field type, and a duplicate index registration each make `New`
+**return a non-nil error**.
 
 **Gate:** all pure functions and `New` validation pass before any kv code.
 
@@ -121,7 +123,8 @@ trimmed; manifest and descriptor round-trip through gob.
 
 ### Phase 3 — Data-plane core: `Set` / `Get` / `Delete` *(the heart)*
 
-**Build:**
+**Build:** all three first resolve `T`'s plan and fail with `ErrUnregisteredType`
+if it was not registered with `WithType`.
 - `Set[T]` — validate `key` (`ErrInvalidKey`); read manifest `m/<tid>/<key>`;
   compute new index keys (global + scoped) from `value`; delete stale keys (old
   manifest minus new); write primary, new index keys (value = `key`), and the new
@@ -133,7 +136,9 @@ trimmed; manifest and descriptor round-trip through gob.
 **Tests (kvmemdb, caller tx):** set+get round-trip; overwrite removes stale
 global **and** scoped index entries (verified by a raw scan of the index
 prefixes); delete removes primary + index + manifest; missing get →
-`os.ErrNotExist`; invalid key → `ErrInvalidKey`. Plus a reusable
+`os.ErrNotExist`; invalid key → `ErrInvalidKey`; an unregistered type on
+Set/Get/Delete → `ErrUnregisteredType`; a registered type with no indexes stores
+with an empty manifest. Plus a reusable
 **`checkConsistency`** that scans all index entries and asserts: every entry's
 value resolves to a primary whose field encodes to the entry's `<enc>`; every
 primary's registered fields have matching index entries; and each manifest equals
@@ -144,25 +149,30 @@ and scoped indexes — verified structurally after every mutation.
 
 ### Phase 4 — Global scans (keys): `AscendByField` / `DescendByField` / `ListByField`
 
-**Build:** encode `beg`/`end` (`*F`) to a byte range over `x/<tid>/<field>/`;
-iterate and yield the key (from the index value); `DescendByField` reverses;
-`ListByField` is the single-value range. `field`/`F` validation → `*errp =
-ErrUnknownIndex`; kv/gob errors stop iteration via `errp`.
+**Build:** resolve the global index by its **source field name** (via the plan's
+`globalByField`; on-disk keys still use the index's stable id); encode `beg`/`end`
+(`*F`) to a byte range over `x/<tid>/<ix>/`; iterate and yield the key (from the
+index value); `DescendByField` reverses; `ListByField` is the single-value range.
+`field`/`F` validation → `*errp = ErrUnknownIndex`; kv/gob errors stop iteration
+via `errp`.
 
 **Tests:** ascending/descending order matches field order; `[beg, end)` bounds;
-equality via `ListByField`; ties break by key; unregistered field / `F` mismatch
-→ `errp`; empty range; mid-iteration error propagation.
+equality via `ListByField`; ties break by key; unindexed field / scoped-only field
+as global / `F` mismatch → `errp`; empty range; mid-iteration error propagation.
 
 **Gate:** global scans return keys in correct field order.
 
 ### Phase 5 — Scoped scans (keys): `AscendByScopedField` / `DescendByScopedField` / `ListByScopedField`
 
-**Build:** scan `s/<tid>/<scope>~<order>/` confined to the encoded scope value
-(passed by value, `S`); yield keys; descending and equality variants.
+**Build:** resolve the scoped index by its `(scopeField, orderField)` names (via
+the plan's `scopedByPair`; keys still use the stable id); scan `s/<tid>/<ix>/`
+confined to the encoded scope value (passed by value, `S`); yield keys;
+descending and equality variants.
 
 **Tests:** per-scope ordering; **isolation** — a scan of scope A never yields a
-scope-B key (verified with interleaved data); equality within scope; `S`/`F`
-mismatch → `errp`; a scope with no entries → empty.
+scope-B key (verified with interleaved data, and with prefix-related scope
+values); equality within scope; `S`/`F` mismatch → `errp`; a scope with no
+entries → empty.
 
 **Gate:** scoped scans are confined to the scope and correctly ordered; isolation
 holds.
@@ -171,7 +181,7 @@ holds.
 
 **Build:** build a canonical (sorted) `IndexDescriptor` from the registry;
 `SyncIndexes(db, typeID)` writes `meta/<tid>` for one type (identified by the
-`IndexChange.TypeID` string), `SyncIndexesAll(db)` for every registered type;
+`IndexChange.TypeID` string; per-type only, no whole-store variant);
 `CheckIndexes(db)` reads the stored descriptors and diffs against the registry →
 `[]IndexChange` (`IndexAdded`/`IndexRemoved`/`IndexChanged`, the last for a
 same-identity field-type change). A type with no stored descriptor reports its
@@ -191,18 +201,16 @@ enumerate `o/<tid>/` (prefix scan), decode each object **via the type's reflecte
 plan** (`reflect.New(tp.rtype)` + gob-decode — non-generic, no Go type argument),
 recompute its index keys, write the new keys, delete index keys no longer
 produced (orphans, including de-registered indexes), and rewrite the manifest.
-`ReindexAll(db)` loops the per-type logic over every registered type. Manages its
-own transaction(s); idempotent. Per-type (by `IndexChange.TypeID`) because a
-Store holds multiple types with independent index sets and an upgrade usually
-touches only some (SPEC §7.8).
+Manages its own transaction(s); idempotent. Per-type only (by
+`IndexChange.TypeID`, no whole-store variant) because a Store holds multiple types
+with independent index sets and an upgrade usually touches only some (SPEC §7.8).
 
 **Tests:** register a **new** index over objects written *before* it existed →
 `Reindex` → scans now find them; de-register an index → `Reindex` drops its keys;
 re-type a field → old-encoding keys removed; running `Reindex` twice yields the
 same state (idempotent); `Reindex` repairs a manually corrupted/missing index
 entry; manifests updated to match; **isolation** — with two registered types,
-reindexing `A` leaves type `B`'s records untouched; `ReindexAll` reconciles both;
-an unknown `typeID` errors.
+reindexing `A` leaves type `B`'s records untouched; an unknown `typeID` errors.
 
 **Gate:** backfill populates a new index over pre-existing data; orphans removed;
 idempotent; a per-type reindex touches only that type.

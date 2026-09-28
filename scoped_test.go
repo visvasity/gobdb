@@ -64,7 +64,6 @@ func seedScoped(t *testing.T, db kv.Database, s *Store, key, account string, at 
 func TestScopedOrderWithinScope(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
-	// acctA objects out of time order.
 	seedScoped(t, db, s, "a3", "acctA", time.Unix(300, 0))
 	seedScoped(t, db, s, "a1", "acctA", time.Unix(100, 0))
 	seedScoped(t, db, s, "a2", "acctA", time.Unix(200, 0))
@@ -83,7 +82,6 @@ func TestScopedOrderWithinScope(t *testing.T) {
 func TestScopedIsolation(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
-	// Interleave two accounts with overlapping times.
 	seedScoped(t, db, s, "a1", "acctA", time.Unix(100, 0))
 	seedScoped(t, db, s, "b1", "acctB", time.Unix(150, 0))
 	seedScoped(t, db, s, "a2", "acctA", time.Unix(200, 0))
@@ -113,7 +111,6 @@ func TestScopedIsolation(t *testing.T) {
 func TestScopedIsolationAdjacentScopeValues(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
-	// "acct" is a prefix of "acct2".
 	seedScoped(t, db, s, "x", "acct", time.Unix(100, 0))
 	seedScoped(t, db, s, "y", "acct2", time.Unix(50, 0))
 
@@ -166,7 +163,6 @@ func TestScopedDescend(t *testing.T) {
 func TestListByScopedFieldEquality(t *testing.T) {
 	db := newTestDB()
 	s := indexedStore(t)
-	// Two acctA objects at the same time, one acctB at that time.
 	seedScoped(t, db, s, "a1", "acctA", time.Unix(500, 0))
 	seedScoped(t, db, s, "a2", "acctA", time.Unix(500, 0))
 	seedScoped(t, db, s, "b1", "acctB", time.Unix(500, 0))
@@ -202,8 +198,8 @@ func TestScopedUnknownIndex(t *testing.T) {
 	s := indexedStore(t)
 	seedScoped(t, db, s, "a1", "acctA", time.Unix(100, 0))
 
-	// Unregistered scoped pair.
-	if _, err := collectAscScoped[planObj, string, time.Time](t, db, s, "AccountID", "Seq", "acctA", nil, nil); !errors.Is(err, ErrUnknownIndex) {
+	// Unregistered (scopeField, orderField) pair.
+	if _, err := collectAscScoped[planObj, string, int64](t, db, s, "AccountID", "Seq", "acctA", nil, nil); !errors.Is(err, ErrUnknownIndex) {
 		t.Errorf("unknown scoped pair: err = %v, want ErrUnknownIndex", err)
 	}
 	// Wrong scope type S (AccountID is string, given as int).

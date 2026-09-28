@@ -11,74 +11,67 @@ import (
 	"github.com/visvasity/kv"
 )
 
-// tidOf returns the encoded <tid> for a test type registered under s.
+// tidOf returns the stable type id for a test type registered under s.
 func tidOf[T any](s *Store) string {
 	return s.plans[reflect.TypeFor[T]()].tid
 }
 
-// TestKeyBuilders asserts the five key classes produce the exact strings SPEC §4
-// prescribes, with correct "/" structure and "+" separators.
-func TestKeyBuilders(t *testing.T) {
+// keyStore builds a Store over planObj with a stable type id and one global and
+// one scoped index, for the key-layout tests.
+func keyStore(t *testing.T) *Store {
+	t.Helper()
 	s, err := New("ks/", // trailing slash must be trimmed
-		WithIndexField[planObj]("Name"),
-		WithScopedIndexField[planObj]("AccountID", "CreatedAt"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tid := tidOf[planObj](s)
-
-	if got, want := s.primaryKey(tid, "k1"), "ks/o/"+tid+"/k1"; got != want {
-		t.Errorf("primaryKey = %q, want %q", got, want)
-	}
-	if got, want := s.primaryPrefix(tid), "ks/o/"+tid+"/"; got != want {
-		t.Errorf("primaryPrefix = %q, want %q", got, want)
-	}
-	if got, want := s.globalIndexKey(tid, "Name", "ENC", "k1"), "ks/x/"+tid+"/Name/ENC+k1"; got != want {
-		t.Errorf("globalIndexKey = %q, want %q", got, want)
-	}
-	if got, want := s.globalFieldPrefix(tid, "Name"), "ks/x/"+tid+"/Name/"; got != want {
-		t.Errorf("globalFieldPrefix = %q, want %q", got, want)
-	}
-	if got, want := s.scopedIndexKey(tid, "AccountID~CreatedAt", "SV", "OV", "k1"), "ks/s/"+tid+"/AccountID~CreatedAt/SV+OV+k1"; got != want {
-		t.Errorf("scopedIndexKey = %q, want %q", got, want)
-	}
-	if got, want := s.scopedScopePrefix(tid, "AccountID~CreatedAt", "SV"), "ks/s/"+tid+"/AccountID~CreatedAt/SV+"; got != want {
-		t.Errorf("scopedScopePrefix = %q, want %q", got, want)
-	}
-	if got, want := s.manifestKey(tid, "k1"), "ks/m/"+tid+"/k1"; got != want {
-		t.Errorf("manifestKey = %q, want %q", got, want)
-	}
-	if got, want := s.metaKey(tid), "ks/meta/"+tid; got != want {
-		t.Errorf("metaKey = %q, want %q", got, want)
-	}
+	return s
 }
 
-// TestKeyDeterminism asserts key builders are pure (same inputs, same output)
-// and that <tid> is "/"-free so it never breaks the segment structure (SPEC §4,
-// §9.2).
-func TestKeyDeterminism(t *testing.T) {
-	s, err := New("ks", WithIndexField[planObj]("Name"))
-	if err != nil {
-		t.Fatal(err)
-	}
+// TestKeyBuilders asserts the five key classes produce the exact strings SPEC §4
+// prescribes, from stable ids, with correct "/" structure and "+" separators.
+func TestKeyBuilders(t *testing.T) {
+	s := keyStore(t)
 	tid := tidOf[planObj](s)
-	if strings.ContainsRune(tid, '/') {
-		t.Errorf("tid %q contains '/'", tid)
+	if tid != "obj" {
+		t.Fatalf("tid = %q, want obj", tid)
 	}
-	a := s.globalIndexKey(tid, "Name", "ENC", "k1")
-	b := s.globalIndexKey(tid, "Name", "ENC", "k1")
-	if a != b {
-		t.Errorf("globalIndexKey not deterministic: %q vs %q", a, b)
+
+	if got, want := s.primaryKey(tid, "k1"), "ks/o/obj/k1"; got != want {
+		t.Errorf("primaryKey = %q, want %q", got, want)
+	}
+	if got, want := s.primaryPrefix(tid), "ks/o/obj/"; got != want {
+		t.Errorf("primaryPrefix = %q, want %q", got, want)
+	}
+	if got, want := s.globalIndexKey(tid, "by_name", "ENC", "k1"), "ks/x/obj/by_name/ENC+k1"; got != want {
+		t.Errorf("globalIndexKey = %q, want %q", got, want)
+	}
+	if got, want := s.globalIndexPrefix(tid, "by_name"), "ks/x/obj/by_name/"; got != want {
+		t.Errorf("globalIndexPrefix = %q, want %q", got, want)
+	}
+	if got, want := s.scopedIndexKey(tid, "by_acct_created", "SV", "OV", "k1"), "ks/s/obj/by_acct_created/SV+OV+k1"; got != want {
+		t.Errorf("scopedIndexKey = %q, want %q", got, want)
+	}
+	if got, want := s.scopedScopePrefix(tid, "by_acct_created", "SV"), "ks/s/obj/by_acct_created/SV+"; got != want {
+		t.Errorf("scopedScopePrefix = %q, want %q", got, want)
+	}
+	if got, want := s.manifestKey(tid, "k1"), "ks/m/obj/k1"; got != want {
+		t.Errorf("manifestKey = %q, want %q", got, want)
+	}
+	if got, want := s.metaKey(tid), "ks/meta/obj"; got != want {
+		t.Errorf("metaKey = %q, want %q", got, want)
 	}
 }
 
 // TestPrimaryPrefixCoversKeys asserts a primary key is under the type's primary
 // prefix, so an enumeration by prefix reaches every object (SPEC §7.8).
 func TestPrimaryPrefixCoversKeys(t *testing.T) {
-	s, _ := New("ks")
-	tp, _ := s.planFor(reflect.TypeFor[planObj]())
-	if !strings.HasPrefix(s.primaryKey(tp.tid, "abc"), s.primaryPrefix(tp.tid)) {
+	s := keyStore(t)
+	tid := tidOf[planObj](s)
+	if !strings.HasPrefix(s.primaryKey(tid, "abc"), s.primaryPrefix(tid)) {
 		t.Errorf("primaryKey not under primaryPrefix")
 	}
 }
@@ -88,18 +81,15 @@ func TestPrimaryPrefixCoversKeys(t *testing.T) {
 // entries reconstruct the exact full index keys (SPEC §4 note 3, §7.2).
 func TestManifestRoundTrip(t *testing.T) {
 	db := newTestDB()
-	s, err := New("ks", WithIndexField[planObj]("Name"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := keyStore(t)
 	tid := tidOf[planObj](s)
 	entries := []manifestEntry{
-		{Scoped: false, Path: "Name", Enc: "ENC"},
-		{Scoped: true, Path: "AccountID~CreatedAt", Enc: "SV", Enc2: "OV"},
+		{Index: "by_name", Enc: "ENC"},
+		{Scoped: true, Index: "by_acct_created", Enc: "SV", Enc2: "OV"},
 	}
 	wantKeys := []string{
-		s.globalIndexKey(tid, "Name", "ENC", "k1"),
-		s.scopedIndexKey(tid, "AccountID~CreatedAt", "SV", "OV", "k1"),
+		s.globalIndexKey(tid, "by_name", "ENC", "k1"),
+		s.scopedIndexKey(tid, "by_acct_created", "SV", "OV", "k1"),
 	}
 
 	withR(t, db, func(ctx context.Context, r kv.Reader) error {
@@ -153,17 +143,15 @@ func TestManifestRoundTrip(t *testing.T) {
 // a missing one reads as absent (SPEC §4, §7.7).
 func TestDescriptorRoundTrip(t *testing.T) {
 	db := newTestDB()
-	s, err := New("ks", WithIndexField[planObj]("Name"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := keyStore(t)
 	tid := tidOf[planObj](s)
 	want := &IndexDescriptor{
 		Version: descriptorVersion,
-		TypeID:  typeName(reflect.TypeFor[planObj]()),
+		TypeID:  "obj",
+		GoType:  typeName(reflect.TypeFor[planObj]()),
 		Indexes: []IndexDesc{
-			{Scoped: false, OrderField: "Name", OrderType: "string"},
-			{Scoped: true, ScopeField: "AccountID", ScopeType: "string", OrderField: "CreatedAt", OrderType: "time.Time"},
+			{Index: "by_name", OrderField: "Name", OrderType: "string"},
+			{Index: "by_acct_created", Scoped: true, ScopeField: "AccountID", ScopeType: "string", OrderField: "CreatedAt", OrderType: "time"},
 		},
 	}
 

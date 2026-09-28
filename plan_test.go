@@ -21,12 +21,13 @@ type planObj struct {
 }
 
 // TestNewBuildsPlan asserts New resolves the registered indexes into the type
-// plan with correct field kinds and identities (SPEC §7.1).
+// plan with correct field kinds, stable ids, and diagnostic Go name (SPEC §7.1).
 func TestNewBuildsPlan(t *testing.T) {
 	s, err := New("ks",
-		WithIndexField[planObj]("Name"),
-		WithIndexField[planObj]("Seq"),
-		WithScopedIndexField[planObj]("AccountID", "CreatedAt"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_name", "Name"),
+		WithIndexField[planObj]("by_seq", "Seq"),
+		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -35,27 +36,30 @@ func TestNewBuildsPlan(t *testing.T) {
 	if !ok {
 		t.Fatal("plan for planObj not registered")
 	}
+	if tp.tid != "obj" {
+		t.Errorf("tid = %q, want %q", tp.tid, "obj")
+	}
+	if tp.goType != typeName(reflect.TypeFor[planObj]()) {
+		t.Errorf("goType = %q", tp.goType)
+	}
+	if s.byTID["obj"] != tp {
+		t.Errorf("byTID[obj] does not resolve to the plan")
+	}
 	if len(tp.globals) != 2 {
 		t.Errorf("globals = %d, want 2", len(tp.globals))
 	}
-	if g := tp.globals["Name"]; g == nil || g.kind != kindString {
-		t.Errorf("global Name = %+v, want kindString", g)
+	if g := tp.globals["by_name"]; g == nil || g.kind != kindString || g.field != "Name" {
+		t.Errorf("global by_name = %+v, want kindString on Name", g)
 	}
-	if g := tp.globals["Seq"]; g == nil || g.kind != kindInt {
-		t.Errorf("global Seq = %+v, want kindInt", g)
+	if g := tp.globals["by_seq"]; g == nil || g.kind != kindInt {
+		t.Errorf("global by_seq = %+v, want kindInt", g)
 	}
-	if len(tp.scopeds) != 1 {
-		t.Fatalf("scopeds = %d, want 1", len(tp.scopeds))
-	}
-	si := tp.scopeds["AccountID~CreatedAt"]
+	si := tp.scopeds["by_acct_created"]
 	if si == nil {
-		t.Fatal("scoped index AccountID~CreatedAt not registered")
+		t.Fatal("scoped index by_acct_created not registered")
 	}
 	if si.scopeKind != kindString || si.orderKind != kindTime {
 		t.Errorf("scoped kinds = (%v,%v), want (string,time)", si.scopeKind, si.orderKind)
-	}
-	if tp.typeName != typeName(reflect.TypeFor[planObj]()) {
-		t.Errorf("typeName = %q", tp.typeName)
 	}
 }
 
@@ -89,14 +93,23 @@ func TestKindOf(t *testing.T) {
 
 // TestEncodeFieldValue asserts field extraction feeds the matching encoder.
 func TestEncodeFieldValue(t *testing.T) {
+	s, err := New("ks",
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_seq", "Seq"),
+		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := s.plans[reflect.TypeFor[planObj]()]
 	obj := planObj{AccountID: "acct", CreatedAt: time.Unix(5, 0), Seq: -3, Count: 7, Name: "n"}
 	v := reflect.ValueOf(obj)
-	tp, _ := (&Store{plans: map[reflect.Type]*typePlan{}}).planFor(reflect.TypeFor[planObj]())
-	gi, _ := tp.resolveGlobal("Seq")
+
+	gi := tp.globals["by_seq"]
 	if got, want := encodeFieldValue(v, gi.index, gi.kind), encodeInt64(-3); got != want {
 		t.Errorf("Seq: got %q want %q", got, want)
 	}
-	si, _ := tp.resolveScoped("AccountID", "CreatedAt")
+	si := tp.scopeds["by_acct_created"]
 	if got, want := encodeFieldValue(v, si.scopeIndex, si.scopeKind), encodeString("acct"); got != want {
 		t.Errorf("AccountID: got %q want %q", got, want)
 	}
@@ -115,28 +128,58 @@ func TestNewErrors(t *testing.T) {
 		{"empty keyspace", func() (*Store, error) {
 			return New("")
 		}},
+		{"non-struct type", func() (*Store, error) {
+			return New("ks", WithType[int]("i"))
+		}},
+		{"invalid type id", func() (*Store, error) {
+			return New("ks", WithType[planObj]("bad/id"))
+		}},
+		{"empty type id", func() (*Store, error) {
+			return New("ks", WithType[planObj](""))
+		}},
+		{"duplicate type registration", func() (*Store, error) {
+			return New("ks", WithType[planObj]("a"), WithType[planObj]("b"))
+		}},
+		{"duplicate type id", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithType[acctObj]("obj"))
+		}},
+		{"index without WithType", func() (*Store, error) {
+			return New("ks", WithIndexField[planObj]("by_name", "Name"))
+		}},
 		{"unknown field", func() (*Store, error) {
-			return New("ks", WithIndexField[planObj]("Nope"))
+			return New("ks", WithType[planObj]("obj"), WithIndexField[planObj]("ix", "Nope"))
 		}},
 		{"unexported field", func() (*Store, error) {
-			return New("ks", WithIndexField[planObj]("unexported"))
+			return New("ks", WithType[planObj]("obj"), WithIndexField[planObj]("ix", "unexported"))
 		}},
 		{"unsupported field type", func() (*Store, error) {
-			return New("ks", WithIndexField[planObj]("Blob"))
+			return New("ks", WithType[planObj]("obj"), WithIndexField[planObj]("ix", "Blob"))
 		}},
-		{"duplicate global", func() (*Store, error) {
-			return New("ks", WithIndexField[planObj]("Name"), WithIndexField[planObj]("Name"))
+		{"invalid index id", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithIndexField[planObj]("bad+id", "Name"))
 		}},
-		{"duplicate scoped", func() (*Store, error) {
-			return New("ks",
-				WithScopedIndexField[planObj]("AccountID", "CreatedAt"),
-				WithScopedIndexField[planObj]("AccountID", "CreatedAt"))
+		{"duplicate index id", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"),
+				WithIndexField[planObj]("ix", "Name"),
+				WithIndexField[planObj]("ix", "Seq"))
 		}},
-		{"non-struct type", func() (*Store, error) {
-			return New("ks", WithIndexField[int]("X"))
+		{"index id collides global/scoped", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"),
+				WithIndexField[planObj]("ix", "Name"),
+				WithScopedIndexField[planObj]("ix", "AccountID", "CreatedAt"))
+		}},
+		{"two global indexes on same field", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"),
+				WithIndexField[planObj]("a", "Name"),
+				WithIndexField[planObj]("b", "Name"))
+		}},
+		{"two scoped indexes on same pair", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"),
+				WithScopedIndexField[planObj]("a", "AccountID", "CreatedAt"),
+				WithScopedIndexField[planObj]("b", "AccountID", "CreatedAt"))
 		}},
 		{"scoped unknown order field", func() (*Store, error) {
-			return New("ks", WithScopedIndexField[planObj]("AccountID", "Nope"))
+			return New("ks", WithType[planObj]("obj"), WithScopedIndexField[planObj]("ix", "AccountID", "Nope"))
 		}},
 	}
 	for _, c := range cases {
@@ -167,17 +210,18 @@ func TestNewTrimsKeyspace(t *testing.T) {
 // the same order field are distinct and both register (SPEC §3.3).
 func TestGlobalAndScopedSameFieldCoexist(t *testing.T) {
 	s, err := New("ks",
-		WithIndexField[planObj]("CreatedAt"),
-		WithScopedIndexField[planObj]("AccountID", "CreatedAt"),
+		WithType[planObj]("obj"),
+		WithIndexField[planObj]("by_created", "CreatedAt"),
+		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	tp := s.plans[reflect.TypeFor[planObj]()]
-	if tp.globals["CreatedAt"] == nil {
-		t.Error("global CreatedAt missing")
+	if tp.globals["by_created"] == nil {
+		t.Error("global by_created missing")
 	}
-	if tp.scopeds["AccountID~CreatedAt"] == nil {
-		t.Error("scoped AccountID~CreatedAt missing")
+	if tp.scopeds["by_acct_created"] == nil {
+		t.Error("scoped by_acct_created missing")
 	}
 }

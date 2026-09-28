@@ -3,18 +3,19 @@
 package kvgobs
 
 // Key layout (SPEC §4). All records live under the Store's single keyspace, in
-// five type-namespaced classes. "/" is the fixed structural path separator
-// between segments and never appears inside <tid> (§9.2) or an <enc> value
-// (§9.1). "+" (0x2B) marks the boundary after each variable component and before
-// the trailing object key; it sorts below every base64 alphabet symbol and never
-// occurs inside an <enc> value, so component boundaries are unambiguous and
-// prefix ordering holds (SPEC §4 note 1, §9.3).
+// five type-namespaced classes. <tid> is the stable type id and <ix> the stable
+// index id (SPEC §9) — both caller-assigned, key-safe (no "/", no "+"), and
+// independent of Go identifiers. "/" is the fixed structural path separator
+// between segments. "+" (0x2B) marks the boundary after each variable component
+// and before the trailing object key; it sorts below every base64 alphabet symbol
+// and never occurs inside an <enc> value, so component boundaries are unambiguous
+// and prefix ordering holds (SPEC §4 note 1, §9.3).
 const (
-	classPrimary  = "/o/"    // <ks>/o/<tid>/<key>              -> T
-	classGlobal   = "/x/"    // <ks>/x/<tid>/<field>/<enc>+<key> -> <key>
-	classScoped   = "/s/"    // <ks>/s/<tid>/<name>/<sv>+<ov>+<key> -> <key>
-	classManifest = "/m/"    // <ks>/m/<tid>/<key>              -> []string
-	classMeta     = "/meta/" // <ks>/meta/<tid>                 -> IndexDescriptor
+	classPrimary  = "/o/"    // <ks>/o/<tid>/<key>                 -> T
+	classGlobal   = "/x/"    // <ks>/x/<tid>/<ix>/<enc>+<key>      -> <key>
+	classScoped   = "/s/"    // <ks>/s/<tid>/<ix>/<sv>+<ov>+<key>  -> <key>
+	classManifest = "/m/"    // <ks>/m/<tid>/<key>                 -> []manifestEntry
+	classMeta     = "/meta/" // <ks>/meta/<tid>                    -> IndexDescriptor
 
 	sep = "+" // boundary before the object key (and between scoped components)
 )
@@ -30,36 +31,36 @@ func (s *Store) primaryPrefix(tid string) string {
 	return s.keyspace + classPrimary + tid + "/"
 }
 
-// globalIndexKey is the storage key of one global-index entry: within type
-// <tid>, field <field>, the order-preserving encoding <enc> of the field value,
-// then the object key (SPEC §4).
-func (s *Store) globalIndexKey(tid, field, enc, key string) string {
-	return s.keyspace + classGlobal + tid + "/" + field + "/" + enc + sep + key
+// globalIndexKey is the storage key of one global-index entry: within type <tid>,
+// index <ix>, the order-preserving encoding <enc> of the field value, then the
+// object key (SPEC §4).
+func (s *Store) globalIndexKey(tid, ix, enc, key string) string {
+	return s.keyspace + classGlobal + tid + "/" + ix + "/" + enc + sep + key
 }
 
-// globalFieldPrefix is the prefix covering every entry of one global index
-// (type <tid>, field <field>), the base of an ordered scan (SPEC §7.5).
-func (s *Store) globalFieldPrefix(tid, field string) string {
-	return s.keyspace + classGlobal + tid + "/" + field + "/"
+// globalIndexPrefix is the prefix covering every entry of one global index
+// (type <tid>, index <ix>), the base of an ordered scan (SPEC §7.5).
+func (s *Store) globalIndexPrefix(tid, ix string) string {
+	return s.keyspace + classGlobal + tid + "/" + ix + "/"
 }
 
-// scopedIndexKey is the storage key of one scoped-index entry: within type
-// <tid> and index <name> ("scope~order"), the encoded scope value <encSV>, the
-// encoded order value <encOV>, then the object key (SPEC §4).
-func (s *Store) scopedIndexKey(tid, name, encSV, encOV, key string) string {
-	return s.keyspace + classScoped + tid + "/" + name + "/" + encSV + sep + encOV + sep + key
+// scopedIndexKey is the storage key of one scoped-index entry: within type <tid>
+// and index <ix>, the encoded scope value <encSV>, the encoded order value
+// <encOV>, then the object key (SPEC §4).
+func (s *Store) scopedIndexKey(tid, ix, encSV, encOV, key string) string {
+	return s.keyspace + classScoped + tid + "/" + ix + "/" + encSV + sep + encOV + sep + key
 }
 
 // scopedScopePrefix is the prefix covering every entry of one scope value within
 // a scoped index — the sub-range a scoped scan is confined to, so it never reads
 // another scope's entries (SPEC §7.6). The trailing sep closes the scope
 // component so a scope value can never be the prefix of a longer one.
-func (s *Store) scopedScopePrefix(tid, name, encSV string) string {
-	return s.keyspace + classScoped + tid + "/" + name + "/" + encSV + sep
+func (s *Store) scopedScopePrefix(tid, ix, encSV string) string {
+	return s.keyspace + classScoped + tid + "/" + ix + "/" + encSV + sep
 }
 
-// manifestKey is the storage key of the manifest for object <key> of type
-// <tid>: the list of index keys that object currently occupies (SPEC §4, §7.2).
+// manifestKey is the storage key of the manifest for object <key> of type <tid>:
+// the index entries that object currently occupies (SPEC §4, §7.2).
 func (s *Store) manifestKey(tid, key string) string {
 	return s.keyspace + classManifest + tid + "/" + key
 }

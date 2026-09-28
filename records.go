@@ -16,13 +16,13 @@ import (
 const descriptorVersion = 1
 
 // manifestEntry is the compact on-disk form of one index key an object occupies
-// (SPEC §4 note 3). It stores only the variable components: the class, the index
-// path, and the encoded field value(s). The full index key is reconstructed by
-// indexKey, which supplies the redundant <ks>/<class>/<tid>/ prefix and the
+// (SPEC §4 note 3). It stores only the variable components: the class, the stable
+// index id, and the encoded field value(s). The full index key is reconstructed
+// by indexKey, which supplies the redundant <ks>/<class>/<tid>/ prefix and the
 // repeated +<key> suffix from context, so none of that is persisted.
 type manifestEntry struct {
 	Scoped bool   // false: global index; true: scoped index
-	Path   string // <field> (global) or "<scope>~<order>" (scoped)
+	Index  string // stable index id
 	Enc    string // <enc> (global) or <enc(sv)> (scoped)
 	Enc2   string // "" (global) or <enc(ov)> (scoped)
 }
@@ -32,9 +32,9 @@ type manifestEntry struct {
 // the same components always rebuild the same key that was written.
 func (s *Store) indexKey(tid, key string, e manifestEntry) string {
 	if e.Scoped {
-		return s.scopedIndexKey(tid, e.Path, e.Enc, e.Enc2, key)
+		return s.scopedIndexKey(tid, e.Index, e.Enc, e.Enc2, key)
 	}
-	return s.globalIndexKey(tid, e.Path, e.Enc, key)
+	return s.globalIndexKey(tid, e.Index, e.Enc, key)
 }
 
 // indexKeys reconstructs the full index keys of an object from its manifest

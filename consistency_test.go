@@ -158,7 +158,7 @@ func TestConsistencyDetectsDrift(t *testing.T) {
 	db = newTestDB()
 	setObj(t, db, s, "k", &planObj{AccountID: "a", CreatedAt: time.Unix(1, 0), Seq: 1, Name: "n"})
 	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
-		return rw.Set(ctx, s.globalIndexKey(tid, "Name", encodeString("ghost"), "ghostkey"), strings.NewReader("ghostkey"))
+		return rw.Set(ctx, s.globalIndexKey(tid, "by_name", encodeString("ghost"), "ghostkey"), strings.NewReader("ghostkey"))
 	})
 	if p := consistencyProblems[planObj](t, s, db); len(p) == 0 {
 		t.Error("orphan index entry not detected")
@@ -168,7 +168,7 @@ func TestConsistencyDetectsDrift(t *testing.T) {
 	db = newTestDB()
 	setObj(t, db, s, "k", &planObj{AccountID: "a", CreatedAt: time.Unix(1, 0), Seq: 1, Name: "n"})
 	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
-		return rw.Set(ctx, s.globalIndexKey(tid, "Name", encodeString("stale"), "k"), strings.NewReader("k"))
+		return rw.Set(ctx, s.globalIndexKey(tid, "by_name", encodeString("stale"), "k"), strings.NewReader("k"))
 	})
 	if p := consistencyProblems[planObj](t, s, db); len(p) == 0 {
 		t.Error("stale index entry not detected")
@@ -178,7 +178,7 @@ func TestConsistencyDetectsDrift(t *testing.T) {
 	db = newTestDB()
 	setObj(t, db, s, "k", &planObj{AccountID: "a", CreatedAt: time.Unix(1, 0), Seq: 1, Name: "n"})
 	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
-		return rw.Delete(ctx, s.globalIndexKey(tid, "Name", encodeString("n"), "k"))
+		return rw.Delete(ctx, s.globalIndexKey(tid, "by_name", encodeString("n"), "k"))
 	})
 	if p := consistencyProblems[planObj](t, s, db); len(p) == 0 {
 		t.Error("missing index entry not detected")

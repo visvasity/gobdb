@@ -13,21 +13,22 @@ import (
 	"github.com/visvasity/kv/kvutil"
 )
 
-// typeInfo resolves the encoded type id and index plan for t. A type registered
-// with at least one index has a plan; any other type has none (tp == nil), so it
-// is stored with only a primary and an empty manifest (SPEC goal 1, §3.2). The
-// plans map is written only by New, so this read is safe for concurrent use.
-func (s *Store) typeInfo(t reflect.Type) (tid string, tp *typePlan) {
-	if tp = s.plans[t]; tp != nil {
-		return tp.tid, tp
+// planOf resolves the index plan for t, or reports ErrUnregisteredType if t was
+// not registered with WithType (SPEC §3.2, §7.2). Every stored type must be
+// registered, so its on-disk namespace is a caller-assigned stable id. The plans
+// map is written only by New, so this read is safe for concurrent use.
+func (s *Store) planOf(t reflect.Type) (*typePlan, error) {
+	tp := s.plans[t]
+	if tp == nil {
+		return nil, fmt.Errorf("%w: %s (register it with WithType)", ErrUnregisteredType, typeString(t))
 	}
-	return encodeTypeID(t), nil
+	return tp, nil
 }
 
 // computeEntries derives the manifest entries an object occupies from its struct
-// value, one per registered index (SPEC §7.2 step 3). The order is canonical
-// (by Path, globals before scoped) so a manifest is deterministic and Set is
-// idempotent. A nil plan (unindexed type) yields no entries.
+// value, one per registered index (SPEC §7.2 step 3). The order is canonical (by
+// stable index id) so a manifest is deterministic and Set is idempotent. A nil
+// plan (unindexed type) yields no entries.
 func (s *Store) computeEntries(tp *typePlan, v reflect.Value) []manifestEntry {
 	if tp == nil {
 		return nil
@@ -35,24 +36,19 @@ func (s *Store) computeEntries(tp *typePlan, v reflect.Value) []manifestEntry {
 	entries := make([]manifestEntry, 0, len(tp.globals)+len(tp.scopeds))
 	for _, gi := range tp.globals {
 		entries = append(entries, manifestEntry{
-			Path: gi.field,
-			Enc:  encodeFieldValue(v, gi.index, gi.kind),
+			Index: gi.id,
+			Enc:   encodeFieldValue(v, gi.index, gi.kind),
 		})
 	}
 	for _, si := range tp.scopeds {
 		entries = append(entries, manifestEntry{
 			Scoped: true,
-			Path:   si.name,
+			Index:  si.id,
 			Enc:    encodeFieldValue(v, si.scopeIndex, si.scopeKind),
 			Enc2:   encodeFieldValue(v, si.orderIndex, si.orderKind),
 		})
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Path != entries[j].Path {
-			return entries[i].Path < entries[j].Path
-		}
-		return !entries[i].Scoped && entries[j].Scoped
-	})
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Index < entries[j].Index })
 	return entries
 }
 
@@ -79,7 +75,11 @@ func Set[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string, val
 	if value == nil {
 		return fmt.Errorf("kvgobs: nil value for key %q", key)
 	}
-	tid, tp := s.typeInfo(reflect.TypeFor[T]())
+	tp, err := s.planOf(reflect.TypeFor[T]())
+	if err != nil {
+		return err
+	}
+	tid := tp.tid
 
 	// New index keys computed from the value.
 	entries := s.computeEntries(tp, reflect.ValueOf(value).Elem())
@@ -128,9 +128,12 @@ func Get[T any](ctx context.Context, s *Store, r kv.Reader, key string) (*T, err
 	if err := validateKey(key); err != nil {
 		return nil, err
 	}
-	tid, _ := s.typeInfo(reflect.TypeFor[T]())
+	tp, err := s.planOf(reflect.TypeFor[T]())
+	if err != nil {
+		return nil, err
+	}
 	var out T
-	if err := kvutil.GetGob(ctx, r, s.primaryKey(tid, key), &out); err != nil {
+	if err := kvutil.GetGob(ctx, r, s.primaryKey(tp.tid, key), &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -144,7 +147,11 @@ func Delete[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string) 
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	tid, _ := s.typeInfo(reflect.TypeFor[T]())
+	tp, err := s.planOf(reflect.TypeFor[T]())
+	if err != nil {
+		return err
+	}
+	tid := tp.tid
 
 	entries, ok, err := s.getManifest(ctx, rw, tid, key)
 	if err != nil {
