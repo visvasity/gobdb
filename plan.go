@@ -27,9 +27,10 @@ var timeType = reflect.TypeFor[time.Time]()
 // globalIndex is a resolved global index: one field of T, ordered across all
 // objects of the type (SPEC §3.3, §7.5).
 type globalIndex struct {
-	field string    // field name as registered
-	index []int     // reflect field-index path (StructField.Index)
-	kind  fieldKind // how to encode the field value
+	field string       // field name as registered
+	index []int        // reflect field-index path (StructField.Index)
+	kind  fieldKind    // how to encode the field value
+	ftype reflect.Type // the field's Go type, for scan F-parameter validation
 }
 
 // scopedIndex is a resolved account-scoped index: within each scopeField value,
@@ -39,9 +40,11 @@ type scopedIndex struct {
 	scopeField string
 	scopeIndex []int
 	scopeKind  fieldKind
+	scopeType  reflect.Type
 	orderField string
 	orderIndex []int
 	orderKind  fieldKind
+	orderType  reflect.Type
 }
 
 // typePlan holds everything reflected once for a registered type T: its identity
@@ -81,7 +84,7 @@ func (tp *typePlan) resolveGlobal(field string) (*globalIndex, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &globalIndex{field: field, index: sf.Index, kind: kind}, nil
+	return &globalIndex{field: field, index: sf.Index, kind: kind, ftype: sf.Type}, nil
 }
 
 // resolveScoped validates and resolves a scoped index (scopeField, orderField)
@@ -100,9 +103,11 @@ func (tp *typePlan) resolveScoped(scopeField, orderField string) (*scopedIndex, 
 		scopeField: scopeField,
 		scopeIndex: sf.Index,
 		scopeKind:  sk,
+		scopeType:  sf.Type,
 		orderField: orderField,
 		orderIndex: of.Index,
 		orderKind:  ok,
+		orderType:  of.Type,
 	}, nil
 }
 
@@ -146,7 +151,15 @@ func kindOf(t reflect.Type) (fieldKind, bool) {
 // order-preserving encoding for the given kind (SPEC §9.1). v must be a value of
 // the plan's type (a struct, not a pointer).
 func encodeFieldValue(v reflect.Value, index []int, kind fieldKind) string {
-	fv := v.FieldByIndex(index)
+	return encodeReflect(kind, v.FieldByIndex(index))
+}
+
+// encodeReflect returns the order-preserving encoding of a standalone value fv,
+// interpreted per kind (SPEC §9.1). It underlies both field extraction and scan
+// bound encoding; fv's dynamic type must be compatible with kind (guaranteed by
+// the caller: registered field kinds, or an F-parameter validated against the
+// index's field type).
+func encodeReflect(kind fieldKind, fv reflect.Value) string {
 	switch kind {
 	case kindString:
 		return encodeString(fv.String())

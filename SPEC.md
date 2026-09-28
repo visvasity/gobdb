@@ -341,6 +341,23 @@ type's indexes changed across an upgrade.
 
 A detected change indicates that indexes were added, removed, or **re-typed**
 (same index identity, changed field type ⇒ different encoding ⇒ must be rebuilt).
+
+The field type recorded in the descriptor (`IndexDesc.ScopeType`/`OrderType`) is
+the **encoding class**, not the concrete Go type: one of `string`, `int` (any
+signed width), `uint` (any unsigned width), or `time`. This is deliberate,
+because the encoding (§9.1) widens every signed field to `int64` and every
+unsigned field to `uint64` before encoding, so the on-disk bytes are
+**width-independent**. Consequently:
+
+- Promoting a field `int32 → int64` (or `uint16 → uint64`, etc.) leaves the
+  encoding class unchanged, so `CheckIndexes` reports **no change and no reindex
+  is required** — the stored index keys are already exactly what the widened field
+  produces.
+- Changing the class — signed ↔ unsigned (the sign bias flips), any int ↔ `time`
+  (the extracted value changes from the raw integer to `UnixNano`), or anything ↔
+  `string` — changes the bytes and is reported as `IndexChanged`, requiring a
+  `Reindex`.
+
 v1 only *reports* changes; acting on them (backfill/gating) is future work (§12).
 
 ### 7.8 Reindex
@@ -423,9 +440,9 @@ type IndexDescriptor struct {
 type IndexDesc struct {
 	Scoped     bool
 	ScopeField string // "" for a global index
-	ScopeType  string // encoding-relevant Go type of the scope field
+	ScopeType  string // encoding class of the scope field: "string"|"int"|"uint"|"time"
 	OrderField string
-	OrderType  string // encoding-relevant Go type of the order field
+	OrderType  string // encoding class of the order field: "string"|"int"|"uint"|"time"
 }
 
 // IndexChangeKind classifies a detected index difference.

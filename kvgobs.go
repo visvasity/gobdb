@@ -125,13 +125,16 @@ type IndexDescriptor struct {
 	Indexes []IndexDesc // canonical (sorted) list
 }
 
-// IndexDesc describes one registered index (SPEC §8).
+// IndexDesc describes one registered index (SPEC §8). The type fields record the
+// encoding class ("string", "int", "uint", or "time"), not the concrete Go type,
+// so a pure width promotion (e.g. int32 -> int64) is not seen as a change and
+// needs no reindex (SPEC §7.7).
 type IndexDesc struct {
 	Scoped     bool
 	ScopeField string // "" for a global index
-	ScopeType  string // encoding-relevant Go type of the scope field
+	ScopeType  string // encoding class of the scope field: "string"|"int"|"uint"|"time"
 	OrderField string
-	OrderType  string // encoding-relevant Go type of the order field
+	OrderType  string // encoding class of the order field: "string"|"int"|"uint"|"time"
 }
 
 // IndexChangeKind classifies a detected index difference (SPEC §8).
