@@ -81,21 +81,33 @@ func Set[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string, val
 	}
 	tid := tp.tid
 
-	// New index keys computed from the value.
+	// Write the primary, then reconcile its index entries and manifest. Within one
+	// transaction the write order is immaterial; reconcile reads the old manifest
+	// (never the old object) to drive stale-link removal.
 	entries := s.computeEntries(tp, reflect.ValueOf(value).Elem())
+	if err := kvutil.SetGob(ctx, rw, s.primaryKey(tid, key), value); err != nil {
+		return fmt.Errorf("kvgobs: write primary: %w", err)
+	}
+	return s.reconcile(ctx, rw, tid, key, entries)
+}
+
+// reconcile brings one object's index entries and manifest to match entries (the
+// object's currently registered index keys), within rw: it removes every index
+// key the object's stored manifest lists that entries no longer produces, writes
+// every current index key (value = the object key), and rewrites the manifest. It
+// reads the manifest, never the object, and is idempotent — the shared core of
+// Set (§7.2) and Reindex (§7.8).
+func (s *Store) reconcile(ctx context.Context, rw kv.ReadWriter, tid, key string, entries []manifestEntry) error {
 	newKeys := s.indexKeys(tid, key, entries)
 	newSet := make(map[string]struct{}, len(newKeys))
 	for _, k := range newKeys {
 		newSet[k] = struct{}{}
 	}
 
-	// Old index keys read from the manifest (never decodes the old object).
 	oldEntries, _, err := s.getManifest(ctx, rw, tid, key)
 	if err != nil {
 		return err
 	}
-
-	// Remove stale links: every old key that is not also a new key.
 	for _, k := range s.indexKeys(tid, key, oldEntries) {
 		if _, ok := newSet[k]; ok {
 			continue
@@ -104,18 +116,11 @@ func Set[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string, val
 			return fmt.Errorf("kvgobs: delete stale index key: %w", err)
 		}
 	}
-
-	// Write the primary.
-	if err := kvutil.SetGob(ctx, rw, s.primaryKey(tid, key), value); err != nil {
-		return fmt.Errorf("kvgobs: write primary: %w", err)
-	}
-	// Write each new index key with the object key as its (raw) value.
 	for _, k := range newKeys {
 		if err := rw.Set(ctx, k, strings.NewReader(key)); err != nil {
 			return fmt.Errorf("kvgobs: write index key: %w", err)
 		}
 	}
-	// Write the manifest.
 	if err := s.putManifest(ctx, rw, tid, key, entries); err != nil {
 		return fmt.Errorf("kvgobs: write manifest: %w", err)
 	}

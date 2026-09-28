@@ -53,8 +53,8 @@ document are to be interpreted as described in RFC 2119.
 3. **Pagination.** Deferred to a future revision (§12); v1 exposes streaming
    iterators only.
 4. **Migration orchestration.** v1 provides index-change *detection* (§7.7) and a
-   per-type `Reindex` (§7.8); build-state gating,
-   resumable/chunked backfills, and staged rollouts are future work (§12).
+   per-type, transaction-bounded `Reindex` (§7.8); build-state gating, resumable/
+   throttled backfills, orphan GC, and staged rollouts are future work (§12).
 5. **Value-schema validation or migration.** A value is an opaque gob blob; the
    caller owns its type's evolution.
 
@@ -248,8 +248,9 @@ caller-supplied `kv.Reader` (reads) or `kv.ReadWriter` (writes):
 
 **Maintenance plane** — `Reindex`, `CheckIndexes`, `SyncIndexes`. Each takes a
 `kv.Database` and manages its **own** transaction(s), because it runs standalone
-(at startup or on migration) and, for `Reindex`, may span more work than one
-transaction should hold.
+(at startup or on migration). `Reindex` in particular spreads its work across
+**many** transactions, each bounded so it never exceeds a backend's per-transaction
+limit (§7.8).
 
 ---
 
@@ -427,14 +428,15 @@ v1 only *reports* changes; acting on them (backfill/gating) is future work (§12
 
 ### 7.8 Reindex
 
-`Reindex(ctx, s, db, typeID)` reconciles the index and manifest records of the
-**one type** named by `typeID` (the fully-qualified name reported in
+`Reindex(ctx, s, db, typeID, opts...)` reconciles the index and manifest records
+of the **one type** named by `typeID` (the stable id reported in
 `IndexChange.TypeID`) with that type's currently registered index set and its
-primary data. It enumerates `o/<tid>/`, recomputes the index keys of each object
-(decoding it via the type's reflected plan — the operation is non-generic and
-needs no Go type argument), writes the new keys, removes index keys no longer
-produced (including those of de-registered indexes), and rewrites the manifest.
-It is **idempotent**.
+primary data. It enumerates `o/<tid>/` and, for each object, **reconciles it in
+place** exactly as `Set` does (§7.2): decoding it via the type's reflected plan
+(non-generic, no Go type argument), it writes the object's current index keys,
+deletes any its stored manifest lists that are no longer produced (including
+de-registered indexes and old encodings of re-typed ones), and rewrites the
+manifest. It is **idempotent**.
 
 `Reindex` is per-type because a Store MAY hold several types with independent
 index sets (§3.2), and an upgrade typically changes only some of them;
@@ -448,10 +450,25 @@ an error for an unknown `typeID`. `Reindex` is **per-type only** (there is no
 whole-store variant); an application reconciling several types calls it for each,
 pairing each with `SyncIndexes` for that type (§7.7).
 
-v1 `Reindex` performs its work in the transactions it opens on `db`; it is **not
-resumable or chunked**, so it is intended for bounded collections or maintenance
-windows. Resumable/chunked backfills and build-state gating (so scans never read
-a partially-built index) are future work (§12).
+**`Reindex` spreads its work across many transactions**, each reconciling at most
+`WithReindexNumObjectsPerTx` objects (default conservative), so — sized against a
+backend's per-transaction mutation/size limit, knowing one object mutates up to
+`2*(number of indexes)+1` keys — no single transaction exceeds that limit. A whole
+object is always reconciled within one transaction (never split), and because it
+reconciles in
+place there is **no delete-everything phase** — the index stays continuously
+usable and each object is consistent at every moment; an interrupted `Reindex`
+leaves already-reconciled objects correct, and a **re-run completes** it (it is
+idempotent and rescans from the start).
+
+Because it visits only existing primaries, `Reindex` reconciles every object to
+the current definitions but does **not** garbage-collect orphaned records that
+reference no primary (which atomic `Set`/`Delete` never create). It is also **not
+resumable across a restart** (it rescans) nor **online-coordinated** with
+concurrent writers of a different index set, so it targets bounded collections or
+maintenance windows. Resumable/throttled backfills, orphan GC, build-state gating
+(so scans never read a partially-built index), and staged online rollout are
+future work (§12).
 
 ---
 
@@ -516,8 +533,16 @@ func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.
 // Reindex reconciles the records of the one type named by the stable typeID (as
 // reported in IndexChange.TypeID). Per-type only and non-generic: the type is
 // identified by string, so an application can feed CheckIndexes results straight
-// back, reindexing each changed type, without naming Go types.
-func Reindex(ctx context.Context, s *Store, db kv.Database, typeID string) error
+// back, reindexing each changed type, without naming Go types. It spreads its work
+// across transactions of at most WithReindexNumObjectsPerTx objects each.
+func Reindex(ctx context.Context, s *Store, db kv.Database, typeID string, opts ...ReindexOption) error
+
+// ReindexOption tunes Reindex. WithReindexNumObjectsPerTx(n) sets how many objects
+// Reindex reconciles per transaction (default conservative; n<=0 keeps it). Size n
+// against the backend's per-transaction limit: one object mutates up to
+// 2*(number of indexes)+1 keys.
+type ReindexOption func(*reindexConfig)
+func WithReindexNumObjectsPerTx(n int) ReindexOption
 
 // CheckIndexes reports drift for all types at once (tagged per stable TypeID).
 func CheckIndexes(ctx context.Context, s *Store, db kv.Database) ([]IndexChange, error)
@@ -678,7 +703,11 @@ seams without breaking the API:
    convenience, not a serializable cursor).
 2. **Build-state gating.** Marking an index `building` vs `ready` (via the
    descriptor) so scans never read a partially-built index.
-3. **Resumable / chunked / throttled `Reindex`**, and staged online rollout
-   (delete-only → write-only → backfill → public) for mixed-version deploys.
+3. **Resumable / throttled `Reindex`** (v1 bounds each transaction with
+   `WithReindexNumObjectsPerTx`, §7.8, but rescans from the start on a re-run and
+   does not rate-limit), **orphan garbage collection** (sweeping index/manifest
+   records that reference no primary — which atomic `Set`/`Delete` never create),
+   and staged online rollout (delete-only → write-only → backfill → public) for
+   mixed-version deploys.
 4. **Unique indexes** (and a `GetByField` returning a single object), which would
    add an `ErrConflict` and a uniqueness check to `Set`.

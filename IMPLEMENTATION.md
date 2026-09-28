@@ -196,24 +196,30 @@ pending; descriptor round-trips; canonical ordering is stable.
 
 ### Phase 7 — `Reindex`
 
-**Build:** `Reindex(db, typeID)` — for the single type named by `typeID`,
-enumerate `o/<tid>/` (prefix scan), decode each object **via the type's reflected
-plan** (`reflect.New(tp.rtype)` + gob-decode — non-generic, no Go type argument),
-recompute its index keys, write the new keys, delete index keys no longer
-produced (orphans, including de-registered indexes), and rewrite the manifest.
-Manages its own transaction(s); idempotent. Per-type only (by
-`IndexChange.TypeID`, no whole-store variant) because a Store holds multiple types
-with independent index sets and an upgrade usually touches only some (SPEC §7.8).
+**Build:** `Reindex(db, typeID, opts...)` — for the single type named by `typeID`,
+enumerate `o/<tid>/` (prefix scan) and **reconcile each object in place** exactly
+as `Set` does (a shared `reconcile` helper): decode via the type's reflected plan
+(`reflect.New(tp.rtype)` + gob-decode — non-generic, no Go type argument), write
+its current index keys, delete keys its stored manifest lists that are no longer
+produced (de-registered indexes, re-typed old encodings), and rewrite the
+manifest. **Chunked across transactions**, each bounded by
+`WithReindexNumObjectsPerTx` (a whole object never split), resuming each batch
+after the previous batch's last key (`last + "\x00"`; keys carry no NUL). No
+delete-everything phase, so the index stays usable and a re-run completes an
+interrupted one; idempotent. Per-type only (by `IndexChange.TypeID`, no
+whole-store variant). Does not GC orphans of nonexistent primaries (§12).
 
 **Tests:** register a **new** index over objects written *before* it existed →
 `Reindex` → scans now find them; de-register an index → `Reindex` drops its keys;
-re-type a field → old-encoding keys removed; running `Reindex` twice yields the
-same state (idempotent); `Reindex` repairs a manually corrupted/missing index
-entry; manifests updated to match; **isolation** — with two registered types,
-reindexing `A` leaves type `B`'s records untouched; an unknown `typeID` errors.
+running `Reindex` twice yields the same state (idempotent); `Reindex` restores a
+manually-deleted required index entry; manifests updated to match; **chunked** —
+a tiny per-tx budget still reconciles every object; **isolation** — with two
+registered types, reindexing `A` leaves type `B`'s records untouched; an empty
+type is a no-op; an unknown `typeID` errors.
 
-**Gate:** backfill populates a new index over pre-existing data; orphans removed;
-idempotent; a per-type reindex touches only that type.
+**Gate:** backfill populates a new index over pre-existing data; de-registered
+keys dropped; idempotent; transactions bounded; a per-type reindex touches only
+that type.
 
 ### Phase 8 — Hardening & docs
 
@@ -247,7 +253,9 @@ equality scans); Phases 6–7 add evolution detection and backfill.
 - **Pagination** (`AscendPageByField`, scoped paged variants, opaque cursor).
 - **Build-state gating** (`building`/`ready`) so scans never read a partially
   built index.
-- **Resumable / chunked / throttled `Reindex`** and staged online rollout.
+- **Resumable / throttled `Reindex`**, orphan GC, and staged online rollout
+  (v1 `Reindex` is transaction-bounded but rescans on re-run and does not GC
+  orphans of nonexistent primaries).
 - **Unique indexes** and a single-object `GetByField` (would add `ErrConflict`).
 
 These slot in behind the current seams (the descriptor, `Reindex`, the scan
