@@ -170,7 +170,8 @@ holds.
 ### Phase 6 — Metadata: descriptors, `CheckIndexes`, `SyncIndexes`
 
 **Build:** build a canonical (sorted) `IndexDescriptor` from the registry;
-`SyncIndexes(db)` writes `meta/<tid>` for every registered type;
+`SyncIndexes(db, typeID)` writes `meta/<tid>` for one type (identified by the
+`IndexChange.TypeID` string), `SyncIndexesAll(db)` for every registered type;
 `CheckIndexes(db)` reads the stored descriptors and diffs against the registry →
 `[]IndexChange` (`IndexAdded`/`IndexRemoved`/`IndexChanged`, the last for a
 same-identity field-type change). A type with no stored descriptor reports its
@@ -178,25 +179,33 @@ indexes as `IndexAdded`; `CheckIndexes` writes nothing.
 
 **Tests:** first run reports `IndexAdded`; after `SyncIndexes`, no change →
 empty; adding an index → `IndexAdded`; removing → `IndexRemoved`; re-typing a
-field → `IndexChanged`; descriptor round-trips; canonical ordering is stable.
+field → `IndexChanged`; per-type sync leaves an un-reconciled type's change
+pending; descriptor round-trips; canonical ordering is stable.
 
 **Gate:** drift detection is accurate and side-effect-free (except `SyncIndexes`).
 
 ### Phase 7 — `Reindex`
 
-**Build:** `Reindex(db)` — for each registered type, enumerate `o/<tid>/`
-(prefix scan), decode each object, recompute its index keys, write the new keys,
-delete index keys no longer produced (orphans, including de-registered indexes),
-and rewrite the manifest. Manages its own transaction(s); idempotent.
+**Build:** `Reindex(db, typeID)` — for the single type named by `typeID`,
+enumerate `o/<tid>/` (prefix scan), decode each object **via the type's reflected
+plan** (`reflect.New(tp.rtype)` + gob-decode — non-generic, no Go type argument),
+recompute its index keys, write the new keys, delete index keys no longer
+produced (orphans, including de-registered indexes), and rewrite the manifest.
+`ReindexAll(db)` loops the per-type logic over every registered type. Manages its
+own transaction(s); idempotent. Per-type (by `IndexChange.TypeID`) because a
+Store holds multiple types with independent index sets and an upgrade usually
+touches only some (SPEC §7.8).
 
 **Tests:** register a **new** index over objects written *before* it existed →
 `Reindex` → scans now find them; de-register an index → `Reindex` drops its keys;
 re-type a field → old-encoding keys removed; running `Reindex` twice yields the
 same state (idempotent); `Reindex` repairs a manually corrupted/missing index
-entry; manifests updated to match.
+entry; manifests updated to match; **isolation** — with two registered types,
+reindexing `A` leaves type `B`'s records untouched; `ReindexAll` reconciles both;
+an unknown `typeID` errors.
 
 **Gate:** backfill populates a new index over pre-existing data; orphans removed;
-idempotent.
+idempotent; a per-type reindex touches only that type.
 
 ### Phase 8 — Hardening & docs
 

@@ -53,8 +53,8 @@ document are to be interpreted as described in RFC 2119.
 3. **Pagination.** Deferred to a future revision (§12); v1 exposes streaming
    iterators only.
 4. **Migration orchestration.** v1 provides index-change *detection* (§7.7) and a
-   whole-store `Reindex` (§7.8); build-state gating, resumable/chunked backfills,
-   and staged rollouts are future work (§12).
+   per-type `Reindex` (with a whole-store `ReindexAll`, §7.8); build-state gating,
+   resumable/chunked backfills, and staged rollouts are future work (§12).
 5. **Value-schema validation or migration.** A value is an opaque gob blob; the
    caller owns its type's evolution.
 
@@ -330,14 +330,25 @@ field names and types) at `meta/<tid>` so a later build can detect that a
 type's indexes changed across an upgrade.
 
 - `CheckIndexes(ctx, s, db)` reads the stored descriptors, compares them against
-  the currently registered indexes, and returns the differences (`[]IndexChange`;
-  empty means in sync). It is **read-only**. A type with **no stored descriptor
-  yet** (first run) has its indexes reported as `IndexAdded`; nothing is written
-  implicitly.
-- `SyncIndexes(ctx, s, db)` writes the current registered indexes as the new
-  baseline descriptor for every registered type. The application calls it once
-  the current definitions are accepted (on first run, or after reconciling data
-  with `Reindex`).
+  the currently registered indexes, and returns the differences (`[]IndexChange`,
+  tagged per `TypeID`; empty means in sync) for **all** types at once. It is
+  **read-only**. A type with **no stored descriptor yet** (first run) has its
+  indexes reported as `IndexAdded`; nothing is written implicitly.
+- `SyncIndexes(ctx, s, db, typeID)` writes the current registered indexes of the
+  **single type** named by `typeID` (the fully-qualified name carried in
+  `IndexChange.TypeID`) as its new baseline descriptor. `SyncIndexesAll(ctx, s,
+  db)` does so for every registered type. The application calls the sync **once the
+  current definitions are accepted**: on first run, or after reconciling that
+  type's data with `Reindex` (§7.8). It is non-generic — identifying the type by
+  string lets an application drive it directly from `CheckIndexes` results without
+  naming Go types.
+
+  Accepting a baseline is deliberately per-type and pairs with `Reindex`: a
+  descriptor asserts "this type's data matches these definitions," so an
+  application **MUST NOT** sync a type whose data it has not reconciled. When
+  several types changed but only some were reindexed, call `SyncIndexes` for each
+  reconciled `typeID` — `SyncIndexesAll` would wrongly record the un-reconciled
+  types as in sync, hiding their pending work from the next `CheckIndexes`.
 
 A detected change indicates that indexes were added, removed, or **re-typed**
 (same index identity, changed field type ⇒ different encoding ⇒ must be rebuilt).
@@ -362,11 +373,27 @@ v1 only *reports* changes; acting on them (backfill/gating) is future work (§12
 
 ### 7.8 Reindex
 
-`Reindex(ctx, s, db)` reconciles all index and manifest records with the
-currently registered index set and the primary data. For each registered type it
-enumerates `o/<tid>/`, recomputes the index keys of each object, writes the new
-keys, removes index keys no longer produced (including those of de-registered
-indexes), and rewrites the manifest. It is **idempotent**.
+`Reindex(ctx, s, db, typeID)` reconciles the index and manifest records of the
+**one type** named by `typeID` (the fully-qualified name reported in
+`IndexChange.TypeID`) with that type's currently registered index set and its
+primary data. It enumerates `o/<tid>/`, recomputes the index keys of each object
+(decoding it via the type's reflected plan — the operation is non-generic and
+needs no Go type argument), writes the new keys, removes index keys no longer
+produced (including those of de-registered indexes), and rewrites the manifest.
+It is **idempotent**.
+
+`Reindex` is per-type because a Store MAY hold several types with independent
+index sets (§3.2), and an upgrade typically changes only some of them;
+`CheckIndexes` (§7.7) reports its differences per `TypeID`, so an application
+feeds those ids straight back to reindex exactly the types that changed. `typeID`
+**MUST** name a **registered** type — reconciling to a smaller index set (some of
+its indexes de-registered) drops the removed indexes' entries, but a type removed
+from the registry entirely has no plan and so cannot be reindexed (whole-type
+purge is migration orchestration, out of scope, §1.2.4, §12); `Reindex` returns
+an error for an unknown `typeID`.
+
+`ReindexAll(ctx, s, db)` applies `Reindex` to **every registered type**, the
+whole-store convenience for a full reconcile.
 
 v1 `Reindex` performs its work in the transactions it opens on `db`; it is **not
 resumable or chunked**, so it is intended for bounded collections or maintenance
@@ -425,9 +452,21 @@ func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.
 
 // ---- Maintenance plane: manages its own transactions via db ----
 
-func Reindex(ctx context.Context, s *Store, db kv.Database) error
+// Reindex reconciles the records of the type named by typeID (the fully-qualified
+// name reported in IndexChange.TypeID); ReindexAll does so for every registered
+// type. Non-generic: the type is identified by string, so an application can feed
+// CheckIndexes results straight back without naming Go types.
+func Reindex(ctx context.Context, s *Store, db kv.Database, typeID string) error
+func ReindexAll(ctx context.Context, s *Store, db kv.Database) error
+
+// CheckIndexes reports drift for all types at once (tagged per TypeID).
 func CheckIndexes(ctx context.Context, s *Store, db kv.Database) ([]IndexChange, error)
-func SyncIndexes(ctx context.Context, s *Store, db kv.Database) error
+
+// SyncIndexes accepts one type's (typeID's) definitions as the new baseline;
+// SyncIndexesAll does so for every registered type. Sync a type only after
+// reconciling its data.
+func SyncIndexes(ctx context.Context, s *Store, db kv.Database, typeID string) error
+func SyncIndexesAll(ctx context.Context, s *Store, db kv.Database) error
 
 // IndexDescriptor is the persisted description of a type's registered indexes.
 type IndexDescriptor struct {
