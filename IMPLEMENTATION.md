@@ -26,7 +26,7 @@ kvgobs/
   plan.go       // reflection: per-type index plan, field validation & extraction, type id
   encode.go     // order-preserving base64 value encoder + reversible type-id encoder
   keys.go       // key builders (primary, global index, scoped index, manifest, meta)
-  records.go    // on-disk gob records: manifest ([]string), descriptor
+  records.go    // on-disk gob records: manifest ([]manifestEntry), descriptor
   store.go      // data plane: Set, Get, Delete
   scan.go       // data plane: Ascend/Descend/List ByField and ByScopedField (keys)
   meta.go       // maintenance: descriptor build, CheckIndexes, SyncIndexes
@@ -52,7 +52,7 @@ Everything under one keyspace `<ks>`, type-namespaced:
 | primary | `<ks>/o/<tid>/<key>` | `T` |
 | global index | `<ks>/x/<tid>/<field>/<enc>+<key>` | `<key>` |
 | scoped index | `<ks>/s/<tid>/<scope>~<order>/<enc(sv)>+<enc(ov)>+<key>` | `<key>` |
-| manifest | `<ks>/m/<tid>/<key>` | `[]string` (the index keys this object occupies) |
+| manifest | `<ks>/m/<tid>/<key>` | `[]manifestEntry` (compact components of the index keys this object occupies; SPEC §4 note 3) |
 | metadata | `<ks>/meta/<tid>` | `IndexDescriptor` |
 
 `Set`/`Delete` reconcile indexes via the **manifest** — they never decode the
@@ -110,7 +110,8 @@ registration each make `New` **return a non-nil error**.
 ### Phase 2 — Key layout & records
 
 **Build:** key builders for all five classes (§2), with `<tid>` namespacing
-and the `+` separators; the manifest (`[]string`) and `IndexDescriptor` gob
+and the `+` separators; the compact manifest record (`[]manifestEntry`) with its
+full-key reconstruction, and the `IndexDescriptor` gob
 records; the `Store` struct (keyspace + registry) wired by `New`.
 
 **Tests:** key builders produce the expected strings; keyspace trailing-`/` is

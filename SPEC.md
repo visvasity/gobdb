@@ -73,7 +73,7 @@ document are to be interpreted as described in RFC 2119.
 - **Global index** — ordered by one field across all objects of a type.
 - **Scoped index** — ordered by one field *within* each value of a leading scope
   field (per-tenant listings).
-- **Manifest** — the per-object record of the exact index keys the stored object
+- **Manifest** — the per-object record of the exact index entries the stored object
   currently occupies; the input to stale-link removal (§7.2).
 - **Descriptor** — the persisted description of a type's registered indexes, used
   to detect index evolution (§7.7).
@@ -122,7 +122,7 @@ trailing `/` is ignored), in five type-namespaced classes:
 | primary | `<ks>/o/<tid>/<key>` | `T` | the object — enumerable per type (§7.8) |
 | global index | `<ks>/x/<tid>/<field>/<enc>+<key>` | `<key>` | ordered-by-`field` listing across all `T` |
 | scoped index | `<ks>/s/<tid>/<scope>~<order>/<enc(sv)>+<enc(ov)>+<key>` | `<key>` | within scope value `<enc(sv)>`, ordered by `order` |
-| manifest | `<ks>/m/<tid>/<key>` | `[]string` | the exact index keys object `<key>` currently occupies |
+| manifest | `<ks>/m/<tid>/<key>` | `[]manifestEntry` | the exact index entries object `<key>` currently occupies (compact components; §note 3) |
 | metadata | `<ks>/meta/<tid>` | `IndexDescriptor` | the type's registered indexes, for evolution detection |
 
 Where `<enc>` / `<enc(...)>` is the **order-preserving base64** encoding of a
@@ -143,8 +143,29 @@ Notes:
 2. `/` remains only as the fixed structural path separator between segments; it
    never appears inside an `<enc(...)>` value or inside `<tid>` (§9.2), so it is
    never confused with data.
-3. Manifests record the **actually written** index keys, so stale-link removal
-   (§7.2) is correct even after the registered index set changes (§7.7, §7.8).
+3. Manifests record the **actually written** index entries, so stale-link
+   removal (§7.2) is correct even after the registered index set changes (§7.7,
+   §7.8). To avoid storing the redundant `<ks>/<class>/<tid>/` prefix and the
+   repeated trailing `+<key>` suffix in every entry, a manifest does **not** store
+   full index keys; it stores, per entry, only the **variable components** — the
+   class (global/scoped), the index path (`<field>`, or `<scope>~<order>`), and
+   the encoded field value(s) (`<enc>`, or `<enc(sv)>` and `<enc(ov)>`). The full
+   index key is reconstructed on read by prepending `<ks>/<class>/<tid>/` and
+   appending `+<key>`, both of which are known from the manifest's own location.
+   This is equivalent to storing the full keys — reconstruction reproduces exactly
+   what was written, independent of the current registry — and it assumes the key
+   layout (§4) is stable across a process's lifetime (a layout change is a
+   migration event, reconciled by `Reindex`, §7.8). The manifest entry is an
+   internal on-disk record (not part of the public Go API, §8):
+
+   ```go
+   type manifestEntry struct {
+       Scoped bool   // false: global index; true: scoped index
+       Path   string // <field> (global) or "<scope>~<order>" (scoped)
+       Enc    string // <enc> (global) or <enc(sv)> (scoped)
+       Enc2   string // "" (global) or <enc(ov)> (scoped)
+   }
+   ```
 4. The keyspace **MUST** be exclusive to one Store; no other component may write
    under it.
 
@@ -234,14 +255,15 @@ treat a `New` error as fatal.
 index registered for `T`, within the caller's `rw`:
 
 1. `key` is validated (§2); an invalid key fails with `ErrInvalidKey`, no change.
-2. **Read the manifest** `m/<tid>/<key>`. If present, it lists the index keys
-   the currently-stored object occupies.
+2. **Read the manifest** `m/<tid>/<key>`. If present, its entries reconstruct
+   (§4 note 3) the index keys the currently-stored object occupies.
 3. Compute the **new** index keys from `value` for each registered field.
 4. **Remove stale links:** delete every index key in the old manifest not also a
    new key.
 5. Write the primary `o/<tid>/<key> = value`.
 6. Write each new index key with value `<key>`.
-7. Write the manifest `m/<tid>/<key>` = the new list of index keys.
+7. Write the manifest `m/<tid>/<key>` = the new entries (the components of the new
+   index keys).
 
 `Set` **never reads or decodes the previously-stored object**; the manifest read
 in step 2 alone drives stale-link removal. The new value does not reveal the old
@@ -492,7 +514,10 @@ encoded component for a single, simple rule.
    that field is actually needed.
 2. **Manifest overhead.** Each object carries one extra `m/<tid>/<key>` record
    and one extra read per mutation — the price of correct, definition-independent
-   stale-link removal without decoding the object (§7.2).
+   stale-link removal without decoding the object (§7.2). The record stores only
+   the variable per-entry components, not full index keys, so it carries none of
+   the redundant `<ks>/<class>/<tid>/` prefix or the repeated `+<key>` suffix (§4
+   note 3).
 3. **A new index needs a backfill.** A newly registered index is empty for
    pre-existing objects until `Reindex` (§7.8) runs; `CheckIndexes` (§7.7)
    surfaces the change so the operator knows to run it.
