@@ -1,22 +1,12 @@
 // Copyright (c) 2026 Visvasity LLC
 
-// Package kvgobs stores gob-encoded objects under string keys in a
-// github.com/visvasity/kv database and maintains secondary indexes for
-// designated struct fields automatically. See SPEC.md for the normative
-// specification.
-//
-// On-disk identity is decoupled from Go identifiers: a registered type carries a
-// caller-assigned stable type id, and each index a caller-assigned stable index
-// id. The Go package path, type name, and field names are used only at
-// registration time (via reflection, to extract and encode values) and never
-// appear in keys — so renaming a type or field, or moving a package, does not
-// change the stored layout (SPEC §4, §9).
-//
 // This file defines the public configuration surface: the Store, its
 // construction via New and the WithType/WithIndexField/WithScopedIndexField
 // options, the sentinel errors, and the persisted-metadata types used by the
 // maintenance plane. The reflection-driven index plan lives in plan.go and the
-// order-preserving encodings live in encode.go.
+// order-preserving encodings live in encode.go. The package overview is in
+// doc.go.
+
 package kvgobs
 
 import (

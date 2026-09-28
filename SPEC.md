@@ -244,7 +244,13 @@ caller-supplied `kv.Reader` (reads) or `kv.ReadWriter` (writes):
    the read set and concurrent mutations of the same key serialize. **Backend
    caveat:** with backends that do not record a read on a *missing* key (notably
    `github.com/visvasity/kvmemdb`), two concurrent first `Set`s of the same new
-   key may both commit rather than serializing.
+   key may both commit rather than serializing. If those two `Set`s wrote
+   *different* indexed values, the loser's index entry is left behind as a **stale
+   entry** — one that references the (now overwritten) object but that its manifest
+   does not list. Manifest-driven stale removal (§7.2) and `Reindex` (§7.8) both
+   work from the manifest, so neither removes it; only the deferred orphan/stale
+   garbage collection (§12) would. Backends that record missing-key reads serialize
+   the two creates and avoid this entirely.
 
 **Maintenance plane** — `Reindex`, `CheckIndexes`, `SyncIndexes`. Each takes a
 `kv.Database` and manages its **own** transaction(s), because it runs standalone
@@ -461,9 +467,12 @@ usable and each object is consistent at every moment; an interrupted `Reindex`
 leaves already-reconciled objects correct, and a **re-run completes** it (it is
 idempotent and rescans from the start).
 
-Because it visits only existing primaries, `Reindex` reconciles every object to
-the current definitions but does **not** garbage-collect orphaned records that
-reference no primary (which atomic `Set`/`Delete` never create). It is also **not
+Because it visits only existing primaries and reconciles each against **its
+manifest**, `Reindex` brings every object to the current definitions but does
+**not** garbage-collect entries the manifest does not list: records referencing no
+primary, or a stale entry left by the §6 concurrent-create caveat (an entry an
+object never recorded in its manifest). Atomic `Set`/`Delete` never create either;
+sweeping them is deferred orphan/stale GC (§12). It is also **not
 resumable across a restart** (it rescans) nor **online-coordinated** with
 concurrent writers of a different index set, so it targets bounded collections or
 maintenance windows. Resumable/throttled backfills, orphan GC, build-state gating
