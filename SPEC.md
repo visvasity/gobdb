@@ -1,0 +1,535 @@
+# kvgobs — Auto-Indexed Gob Objects over kv
+
+**Status:** Normative specification (v1 draft)
+**Module:** `github.com/visvasity/kvgobs`
+**Last updated:** 2026-09-27
+
+`kvgobs` stores gob-encoded objects under string keys in a
+`github.com/visvasity/kv` database and maintains **secondary indexes** for
+designated struct fields automatically. It supports **global** indexes (for
+listings across all objects of a type) and **account-scoped** indexes (for
+per-tenant listings), returns object **keys** from scans (the caller
+materializes objects on demand), composes data-plane operations into the
+**caller's transaction**, and records a per-type **index descriptor** so an
+upgrade can detect that a type's index definitions changed. It follows the
+persistence conventions of `github.com/visvasity/namedb` and
+`github.com/visvasity/userdb`.
+
+The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**,
+**SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** in this
+document are to be interpreted as described in RFC 2119.
+
+---
+
+## 1. Scope
+
+### 1.1 Goals
+
+1. Store gob-encodable values under caller-chosen string keys, read them back
+   typed, through the `kv.Database` API only.
+2. Maintain **secondary indexes** for caller-designated struct fields
+   automatically on every `Set` and `Delete` — **global** (ordered across all
+   objects of a type) and **account-scoped** (ordered within each value of a
+   leading scope field).
+3. **Remove stale index links when an indexed field changes** on overwrite — the
+   central correctness property (§7.2).
+4. List object **keys** in ascending/descending order of an indexed field, or by
+   an exact field value; the caller materializes objects with `Get` under its own
+   snapshot (§7.5, §7.6).
+5. **Compose data-plane operations into the caller's transaction** (they take a
+   `kv.Reader`/`kv.ReadWriter`); **maintenance operations manage their own
+   transactions** (they take a `kv.Database`).
+6. **Enumerate all objects of a type** (primaries are namespaced by type), so a
+   newly registered index can be backfilled (§7.8).
+7. Record a per-type **index descriptor** so an upgrade can **detect** index
+   changes (§7.7), the seam for future migrations.
+
+### 1.2 Non-goals (explicitly out of scope)
+
+1. **A query planner.** Single-field ordered and equality scans only — no
+   multi-field predicates, joins, aggregation, or full-text.
+2. **Unique/constraint indexes.** All indexes are non-unique in v1; a field value
+   MAY be shared by many objects.
+3. **Pagination.** Deferred to a future revision (§12); v1 exposes streaming
+   iterators only.
+4. **Migration orchestration.** v1 provides index-change *detection* (§7.7) and a
+   whole-store `Reindex` (§7.8); build-state gating, resumable/chunked backfills,
+   and staged rollouts are future work (§12).
+5. **Value-schema validation or migration.** A value is an opaque gob blob; the
+   caller owns its type's evolution.
+
+---
+
+## 2. Terminology
+
+- **Object** — a gob-encodable value of a caller type `T`.
+- **Key** — the caller-assigned string under which an object is stored. It
+  **MUST** be non-empty and contain no NUL byte.
+- **Type id** — `T`'s fully-qualified Go type name (`PkgPath` + `.` + `Name`); it
+  namespaces all of `T`'s records so distinct types never collide. In keys it
+  appears as the encoded, `/`-free, reversible form `<tid>` (§9.2).
+- **Indexed field** — an exported struct field registered with `WithIndexField`
+  or `WithScopedIndexField`.
+- **Global index** — ordered by one field across all objects of a type.
+- **Scoped index** — ordered by one field *within* each value of a leading scope
+  field (per-tenant listings).
+- **Manifest** — the per-object record of the exact index keys the stored object
+  currently occupies; the input to stale-link removal (§7.2).
+- **Descriptor** — the persisted description of a type's registered indexes, used
+  to detect index evolution (§7.7).
+- **Store** — configuration (one keyspace + the index registry). It performs no
+  I/O and owns no transactions; storage flows in per call.
+- **Data plane / maintenance plane** — see §6.
+
+---
+
+## 3. Data model
+
+### 3.1 Cardinality
+
+1. Each key maps to **exactly one** stored object (per type, §3.2).
+2. Each indexed field contributes **exactly one** index entry (v1 field types are
+   scalars, §5).
+3. A non-unique index entry for `(type, field, value)` **MAY** be shared by many
+   keys.
+
+### 3.2 Types in one Store
+
+Records are namespaced by `<tid>`, so one Store MAY hold several types and the
+**same key string MAY exist under different types** without collision. `Set`,
+`Get`, and the scan functions are therefore generic over `T`, and `Delete` is
+generic over `T` as well (it must know which type's records to remove, §7.4).
+
+### 3.3 Global vs scoped indexes
+
+A **global** index (staff-wide listings) orders by one field across all objects
+of a type. A **scoped** index (per-tenant listings) orders by one field *within*
+each value of a leading scope field, so a customer's scan is confined to the
+sub-range for their scope value and never reads another scope's entries. A scoped
+index does **not** provide a global order (it groups by scope first), so a global
+index and a scoped index over the same order field are **distinct** indexes,
+maintained independently.
+
+---
+
+## 4. Persistence layout
+
+All records live under the Store's single **keyspace** (a non-empty prefix; any
+trailing `/` is ignored), in five type-namespaced classes:
+
+| Class | Key | Value (gob) | Purpose |
+|-------|-----|-------------|---------|
+| primary | `<ks>/o/<tid>/<key>` | `T` | the object — enumerable per type (§7.8) |
+| global index | `<ks>/x/<tid>/<field>/<enc>+<key>` | `<key>` | ordered-by-`field` listing across all `T` |
+| scoped index | `<ks>/s/<tid>/<scope>~<order>/<enc(sv)>+<enc(ov)>+<key>` | `<key>` | within scope value `<enc(sv)>`, ordered by `order` |
+| manifest | `<ks>/m/<tid>/<key>` | `[]string` | the exact index keys object `<key>` currently occupies |
+| metadata | `<ks>/meta/<tid>` | `IndexDescriptor` | the type's registered indexes, for evolution detection |
+
+Where `<enc>` / `<enc(...)>` is the **order-preserving base64** encoding of a
+field value (§9), `<field>`/`<order>` the order field, `<scope>` the leading
+scope field, and `<tid>` the encoded type id (§9.2). Keys are entirely printable
+ASCII — no NUL, no binary bytes.
+
+Notes:
+
+1. **The separator is `+` (0x2B).** It marks the boundary after each variable
+   component and before the object key. `+` sorts **below every byte of the
+   order-preserving base64 alphabet** (whose lowest symbol is `-`, 0x2D), so a
+   shorter encoding sorts before a longer one and prefix ordering
+   (`enc("ab") < enc("abc")`) holds — the role NUL played, now printable. `+`
+   never appears inside an `<enc(...)>` (base64 output), so component boundaries
+   are unambiguous. The object key is also stored in the index **value**, so a
+   keys-only scan need not parse it out.
+2. `/` remains only as the fixed structural path separator between segments; it
+   never appears inside an `<enc(...)>` value or inside `<tid>` (§9.2), so it is
+   never confused with data.
+3. Manifests record the **actually written** index keys, so stale-link removal
+   (§7.2) is correct even after the registered index set changes (§7.7, §7.8).
+4. The keyspace **MUST** be exclusive to one Store; no other component may write
+   under it.
+
+---
+
+## 5. Indexable field types
+
+A field registered as an index field or a scope field **MUST** be one of:
+
+| Field type | Index order |
+|------------|-------------|
+| `string` | lexical by bytes (any bytes allowed; base64-encoded, §9) |
+| `int`, `int8`, `int16`, `int32`, `int64` | signed numeric |
+| `uint`, `uint8`, `uint16`, `uint32`, `uint64` | unsigned numeric |
+| `time.Time` | chronological (by `UnixNano`) |
+
+`New` fails (§7.1) on any other field type. String values may contain **any
+bytes** (including NUL, control, or non-UTF-8) — they are base64-encoded (§9), so
+no charset restriction applies and the key stays printable. The scan functions
+are generic over the order-field type `F` (and, for scoped scans, the scope type
+`S`); `F`/`S` **MUST** match the registered field types, else the operation
+reports `ErrUnknownIndex` (§7.5, §7.6). Encodings are order-preserving and
+internal (§9); the caller passes typed values, never bytes.
+
+---
+
+## 6. Consistency and transactions
+
+`kvgobs` operations split into two planes:
+
+**Data plane** — `Set`, `Get`, `Delete`, and all scans. Each takes a
+caller-supplied `kv.Reader` (reads) or `kv.ReadWriter` (writes):
+
+1. The Store performs no transaction management and no conflict retry; the
+   caller's transaction owns atomicity, isolation, commit, and retry (as in
+   `userdb`). A `Set`/`Delete` therefore commits atomically with the caller's
+   other writes in the same transaction.
+2. For a single `Set` or `Delete`, the primary write, the manifest write, and all
+   index-key writes/deletes occur within the one supplied `kv.ReadWriter`, so the
+   primary and its indexes can never be observed to drift.
+3. **`Set` and `Delete` never read or decode the stored object.** They read the
+   object's *manifest* (§7.2) to learn which index keys the old value occupies;
+   the value `T` is decoded only by `Get`.
+4. A scan observes the single `kv.Reader` the caller passes for its whole
+   iteration, and (item 2) a key's index entries and its object are always
+   mutually consistent within any snapshot. Therefore, when a scan and the
+   subsequent `Get` share the **same** `kv.Reader`, the materialized object is
+   **guaranteed** to still hold the indexed value the scan matched. Materializing
+   under a *different* snapshot MAY observe an object that has since changed the
+   indexed field or been deleted — that staleness is the caller's responsibility.
+   Callers **SHOULD** therefore reuse the scan's `kv.Reader` when materializing
+   keys with `Get`.
+5. Because a mutation reads the object's manifest before writing, that key enters
+   the read set and concurrent mutations of the same key serialize. **Backend
+   caveat:** with backends that do not record a read on a *missing* key (notably
+   `github.com/visvasity/kvmemdb`), two concurrent first `Set`s of the same new
+   key may both commit rather than serializing.
+
+**Maintenance plane** — `Reindex`, `CheckIndexes`, `SyncIndexes`. Each takes a
+`kv.Database` and manages its **own** transaction(s), because it runs standalone
+(at startup or on migration) and, for `Reindex`, may span more work than one
+transaction should hold.
+
+---
+
+## 7. Operations (normative semantics)
+
+### 7.1 New and options
+
+`New(keyspace, opts...)` builds a Store from configuration only — no I/O, no
+`kv.Database`. Options:
+
+- `WithIndexField[T](field)` registers a **global** index on `field` of `T`.
+- `WithScopedIndexField[T](scopeField, orderField)` registers an **account-scoped**
+  index: within each `scopeField` value, ordered by `orderField`.
+
+`New` reflects each registered `T`, validates eagerly, and **returns a non-nil
+error** on any configuration error: an empty keyspace, a type that is not a
+struct, an unknown or unexported field name, a field whose type is not in §5, or
+a duplicate index registration. On error `New` returns a nil `*Store`. Because
+misconfiguration is a programmer error surfaced at startup, callers **SHOULD**
+treat a `New` error as fatal.
+
+### 7.2 Set — create or overwrite (the core operation)
+
+`Set[T](ctx, s, rw, key, value)` stores `value` under `key` and reconciles every
+index registered for `T`, within the caller's `rw`:
+
+1. `key` is validated (§2); an invalid key fails with `ErrInvalidKey`, no change.
+2. **Read the manifest** `m/<tid>/<key>`. If present, it lists the index keys
+   the currently-stored object occupies.
+3. Compute the **new** index keys from `value` for each registered field.
+4. **Remove stale links:** delete every index key in the old manifest not also a
+   new key.
+5. Write the primary `o/<tid>/<key> = value`.
+6. Write each new index key with value `<key>`.
+7. Write the manifest `m/<tid>/<key>` = the new list of index keys.
+
+`Set` **never reads or decodes the previously-stored object**; the manifest read
+in step 2 alone drives stale-link removal. The new value does not reveal the old
+value's field values, so the store learns what to delete from what was actually
+written — correct even after the registered index set changed (reconciled fully
+by `Reindex`, §7.8).
+
+### 7.3 Get
+
+`Get[T](ctx, s, r, key)` returns the object under `key` decoded as `T`, or
+`os.ErrNotExist`. Callers materialize a scan result by calling `Get` for each
+returned key, under the scan's `kv.Reader` for a consistent view (§6, item 4).
+
+### 7.4 Delete
+
+`Delete[T](ctx, s, rw, key)` removes the object under `key` and all of its index
+links, within the caller's `rw`:
+
+1. Read the manifest `m/<tid>/<key>`. If absent, `Delete` is a no-op and
+   returns nil.
+2. Delete every index key the manifest lists.
+3. Delete the primary and the manifest.
+
+Like `Set`, it does not decode the stored object. It is generic over `T` because
+primaries and manifests are type-namespaced (§3.2).
+
+### 7.5 Global scans — return keys
+
+All scans return object **keys**, not decoded objects: the index entry already
+holds the key, so a scan is a single contiguous range read that never touches the
+objects. Callers materialize with `Get` (§7.3).
+
+- `AscendByField[T, F](ctx, s, r, field, beg, end, errp)` yields keys in
+  **ascending** order of `field` over the half-open range `[beg, end)` (`*F`
+  bounds; a nil bound is unbounded).
+- `DescendByField` is the descending counterpart over `(end, beg]`.
+- `ListByField[T, F](ctx, s, r, field, value, errp)` yields the keys whose `field`
+  **equals** `value` (a non-unique point lookup) — the degenerate single-value
+  range.
+
+Rules: `field` **MUST** be a registered global index of `T` and `F` **MUST** be
+its type, else the iterator yields nothing and sets `*errp` (`ErrUnknownIndex`);
+keys tie-break by object key for a deterministic order; any kv/gob error stops
+iteration and is reported through `errp` (matching `kvutil.AscendGob`).
+
+### 7.6 Scoped scans — return keys
+
+The scoped counterparts iterate **within a single scope value**, passed by value
+(type `S`). `(scopeField, orderField)` **MUST** name a registered scoped index and
+`S`/`F` **MUST** match its field types (`ErrUnknownIndex` otherwise). Because the
+range is confined to the scope's sub-range, a scoped scan **never reads another
+scope's index entries** — the tenancy isolation property, enforced by the key
+range itself.
+
+- `AscendByScopedField[T, S, F](ctx, s, r, scopeField, orderField, scope, beg, end, errp)`
+- `DescendByScopedField[T, S, F](...)`
+- `ListByScopedField[T, S, F](ctx, s, r, scopeField, orderField, scope, value, errp)`
+  — keys within `scope` whose `orderField` equals `value`.
+
+### 7.7 CheckIndexes / SyncIndexes — evolution detection
+
+The Store persists a per-type `IndexDescriptor` (its registered indexes, with
+field names and types) at `meta/<tid>` so a later build can detect that a
+type's indexes changed across an upgrade.
+
+- `CheckIndexes(ctx, s, db)` reads the stored descriptors, compares them against
+  the currently registered indexes, and returns the differences (`[]IndexChange`;
+  empty means in sync). It is **read-only**. A type with **no stored descriptor
+  yet** (first run) has its indexes reported as `IndexAdded`; nothing is written
+  implicitly.
+- `SyncIndexes(ctx, s, db)` writes the current registered indexes as the new
+  baseline descriptor for every registered type. The application calls it once
+  the current definitions are accepted (on first run, or after reconciling data
+  with `Reindex`).
+
+A detected change indicates that indexes were added, removed, or **re-typed**
+(same index identity, changed field type ⇒ different encoding ⇒ must be rebuilt).
+v1 only *reports* changes; acting on them (backfill/gating) is future work (§12).
+
+### 7.8 Reindex
+
+`Reindex(ctx, s, db)` reconciles all index and manifest records with the
+currently registered index set and the primary data. For each registered type it
+enumerates `o/<tid>/`, recomputes the index keys of each object, writes the new
+keys, removes index keys no longer produced (including those of de-registered
+indexes), and rewrites the manifest. It is **idempotent**.
+
+v1 `Reindex` performs its work in the transactions it opens on `db`; it is **not
+resumable or chunked**, so it is intended for bounded collections or maintenance
+windows. Resumable/chunked backfills and build-state gating (so scans never read
+a partially-built index) are future work (§12).
+
+---
+
+## 8. Go API
+
+```go
+package kvgobs
+
+import (
+	"context"
+	"iter"
+
+	"github.com/visvasity/kv"
+)
+
+// Store is configuration only (a keyspace + the index registry); it performs no
+// I/O and owns no transactions. Safe for concurrent use.
+type Store struct { /* unexported */ }
+
+// Option configures a Store; an invalid option makes New return an error.
+type Option func(*Store) error
+
+// New builds a Store under the single keyspace. It returns a non-nil error (and a
+// nil *Store) on an empty keyspace or a bad index registration (non-struct type,
+// unknown/unexported field, unsupported field type, duplicate).
+func New(keyspace string, opts ...Option) (*Store, error)
+
+// WithIndexField registers a global index on field (of type T). The field type
+// MUST be string, an int/uint kind, or time.Time.
+func WithIndexField[T any](field string) Option
+
+// WithScopedIndexField registers an account-scoped index: within each scopeField value
+// of T, objects are ordered by orderField. Both field types MUST be as above.
+func WithScopedIndexField[T any](scopeField, orderField string) Option
+
+// ---- Data plane: composed into the caller's transaction ----
+
+func Set[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string, value *T) error
+func Get[T any](ctx context.Context, s *Store, r kv.Reader, key string) (*T, error)
+func Delete[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string) error
+
+// Global scans return object keys; materialize with Get.
+func AscendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, field string, beg, end *F, errp *error) iter.Seq[string]
+func DescendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, field string, beg, end *F, errp *error) iter.Seq[string]
+func ListByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, field string, value F, errp *error) iter.Seq[string]
+
+// Scoped scans return object keys within one scope value (scope passed by value).
+func AscendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, beg, end *F, errp *error) iter.Seq[string]
+func DescendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, beg, end *F, errp *error) iter.Seq[string]
+func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, value F, errp *error) iter.Seq[string]
+
+// ---- Maintenance plane: manages its own transactions via db ----
+
+func Reindex(ctx context.Context, s *Store, db kv.Database) error
+func CheckIndexes(ctx context.Context, s *Store, db kv.Database) ([]IndexChange, error)
+func SyncIndexes(ctx context.Context, s *Store, db kv.Database) error
+
+// IndexDescriptor is the persisted description of a type's registered indexes.
+type IndexDescriptor struct {
+	Version int          // descriptor format version (starts at 1)
+	TypeID  string       // fully-qualified Go type name
+	Indexes []IndexDesc  // canonical (sorted) list
+}
+
+// IndexDesc describes one registered index.
+type IndexDesc struct {
+	Scoped     bool
+	ScopeField string // "" for a global index
+	ScopeType  string // encoding-relevant Go type of the scope field
+	OrderField string
+	OrderType  string // encoding-relevant Go type of the order field
+}
+
+// IndexChangeKind classifies a detected index difference.
+type IndexChangeKind int
+
+const (
+	IndexAdded IndexChangeKind = iota + 1
+	IndexRemoved
+	IndexChanged // same index identity, changed field type/encoding
+)
+
+// IndexChange is one difference between registered and persisted indexes.
+type IndexChange struct {
+	TypeID string
+	Kind   IndexChangeKind
+	Index  string // "created" (global) or "AccountID~CreatedAt" (scoped)
+	Detail string // human-readable description
+}
+
+// Sentinel errors (comparable with errors.Is). A missing object is os.ErrNotExist.
+var (
+	ErrInvalidKey   error // empty key or a key containing NUL
+	ErrUnknownIndex error // scan named an index not registered for T, or F/S mismatched
+)
+```
+
+---
+
+## 9. Encoding
+
+All encodings are internal; the caller passes typed values, never bytes. Keys are
+entirely printable ASCII.
+
+### 9.1 Order-preserving base64 (field values)
+
+Field values are encoded with an **order-preserving base64**: a 64-symbol
+alphabet in strictly ascending ASCII order, so a bytewise compare of the encoded
+text equals a compare of the source value. The alphabet (digit `i` → the `i`-th
+character) is:
+
+```
+-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz
+```
+
+(that is `-`, `0`–`9`, `A`–`Z`, `_`, `a`–`z` — 64 symbols; **no `/`**, no `.`, no
+`+`, no space, no control). Bits are packed big-endian (MSB first) with the final
+partial group zero-padded and **no `=` padding**. Per field type:
+
+- **unsigned ints** — widened to `uint64`, 8-byte big-endian, base64 → a fixed
+  **11 characters**.
+- **signed ints** — widened to `int64`, biased by `2^63` (so negatives sort
+  before non-negatives), then encoded as the `uint64` above → **11 characters**.
+- **`time.Time`** — `UnixNano` (an `int64`) encoded as the signed case above.
+- **`string`** — the raw string bytes (any bytes) base64-encoded → variable
+  length; byte order is preserved, so string index order is lexical byte order.
+
+Numeric/time encodings are fixed-width; string encodings are variable-width.
+
+### 9.2 Type id encoding
+
+The `<tid>` segment is `base64url(PkgPath) + "." + Name()`, where `PkgPath` and
+`Name` come from `reflect.Type` and `base64url` is Go's `RawURLEncoding`
+(alphabet `A-Za-z0-9-_`, no `/`, no `.`, no padding). Because base64url emits no
+`.`, the first `.` in `<tid>` unambiguously separates the encoded package path
+from the type name, so the **original package path is fully recoverable**
+(base64url-decode the part before the first `.`); `Name` is stored verbatim. This
+is lossless and `/`-free — no hashing.
+
+### 9.3 Separator and ordering
+
+Encoded components and the trailing object key are joined by `+` (0x2B). `+` is
+below the base64 alphabet's lowest symbol (`-`, 0x2D) and never occurs inside a
+base64 value, so it delimits unambiguously and preserves prefix order (a shorter
+value sorts before a longer one that extends it). Fixed-width numeric encodings
+would not strictly need a separator, but `+` is used uniformly after every
+encoded component for a single, simple rule.
+
+---
+
+## 10. Operational considerations
+
+1. **Write amplification.** Each registered index (global or scoped) adds one
+   index write per `Set` and, on overwrite, one delete per stale key. A staff-wide
+   sort and a per-customer sort on the *same* field are two distinct indexes (§4)
+   and cost two writes; register the global one only if a staff-wide listing on
+   that field is actually needed.
+2. **Manifest overhead.** Each object carries one extra `m/<tid>/<key>` record
+   and one extra read per mutation — the price of correct, definition-independent
+   stale-link removal without decoding the object (§7.2).
+3. **A new index needs a backfill.** A newly registered index is empty for
+   pre-existing objects until `Reindex` (§7.8) runs; `CheckIndexes` (§7.7)
+   surfaces the change so the operator knows to run it.
+4. **Composition boundary.** Data-plane mutations are atomic within the caller's
+   transaction but nothing more; maintenance operations manage their own
+   transactions.
+5. **Exclusive keyspace.** It MUST be used by no other component.
+
+---
+
+## 11. Relationship to other modules
+
+- **`kv`** — the sole persistence dependency; `kvgobs` uses its transactions,
+  snapshots, `Ranger`, and the `kvutil` gob/range helpers.
+- **`namedb`, `userdb`** — hand-maintain a fixed, bespoke index with the same
+  read-before-write discipline `kvgobs` generalizes; like them, `kvgobs`
+  data-plane operations take a caller `kv.Reader`/`kv.ReadWriter`.
+- **Application stores** — build domain collections on `kvgobs` by registering
+  the fields their sorted/equality listings need (global for staff-wide views,
+  scoped for per-tenant views), instead of open-coding index maintenance.
+  Authorization, tenancy, and domain rules remain the application's concern.
+
+---
+
+## 12. Deferred / future work
+
+The following are intentionally **out of v1** and slot in behind the current
+seams without breaking the API:
+
+1. **Pagination.** Streaming iterators only in v1. Paged variants
+   (`AscendPageByField`, `AscendPageByScopedField`, …) with an opaque cursor bound
+   to `(type, index, scope, range, direction)` are a future revision; the cursor
+   is a raw index-key position, not a held iterator (`iter.Pull2` is an in-process
+   convenience, not a serializable cursor).
+2. **Build-state gating.** Marking an index `building` vs `ready` (via the
+   descriptor) so scans never read a partially-built index.
+3. **Resumable / chunked / throttled `Reindex`**, and staged online rollout
+   (delete-only → write-only → backfill → public) for mixed-version deploys.
+4. **Unique indexes** (and a `GetByField` returning a single object), which would
+   add an `ErrConflict` and a uniqueness check to `Set`.
