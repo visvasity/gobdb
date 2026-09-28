@@ -113,6 +113,97 @@ func globalRange[F any](s *Store, tid string, gi *globalIndex, beg, end *F) (bke
 	return bkey, ekey
 }
 
+// scopedIndexFor resolves the registered scoped index (scopeField, orderField)
+// on type t, and checks the scan's scope type S and element type F match the
+// index's scope- and order-field Go types. It reports ErrUnknownIndex (into
+// errp) when the type is unregistered, the pair is not a scoped index, or S/F
+// mismatch (SPEC §7.6).
+func (s *Store) scopedIndexFor(t reflect.Type, scopeField, orderField string, stype, ftype reflect.Type, errp *error) (tid string, si *scopedIndex, ok bool) {
+	tp := s.plans[t]
+	if tp == nil {
+		*errp = fmt.Errorf("%w: type %s has no registered indexes", ErrUnknownIndex, typeString(t))
+		return "", nil, false
+	}
+	name := scopeField + "~" + orderField
+	si = tp.scopeds[name]
+	if si == nil {
+		*errp = fmt.Errorf("%w: no scoped index %q on %s", ErrUnknownIndex, name, tp.typeName)
+		return "", nil, false
+	}
+	if stype != si.scopeType {
+		*errp = fmt.Errorf("%w: scope field %q on %s is %s, not %s", ErrUnknownIndex, scopeField, tp.typeName, si.scopeType, stype)
+		return "", nil, false
+	}
+	if ftype != si.orderType {
+		*errp = fmt.Errorf("%w: order field %q on %s is %s, not %s", ErrUnknownIndex, orderField, tp.typeName, si.orderType, ftype)
+		return "", nil, false
+	}
+	return tp.tid, si, true
+}
+
+// AscendByScopedField yields the keys of objects of type T within a single scope
+// value, in ascending order of orderField over the half-open value range
+// [beg, end); a nil bound is unbounded. Because the range is confined to the
+// scope's sub-range, it never reads another scope's entries — the tenancy
+// isolation property (SPEC §7.6). On an unregistered index or an S/F-type
+// mismatch it yields nothing and sets *errp to ErrUnknownIndex.
+func AscendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, beg, end *F, errp *error) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		tid, si, ok := s.scopedIndexFor(reflect.TypeFor[T](), scopeField, orderField, reflect.TypeFor[S](), reflect.TypeFor[F](), errp)
+		if !ok {
+			return
+		}
+		base := s.scopedScopePrefix(tid, si.name, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
+		bkey, ekey := scopedRange(base, si, beg, end)
+		yieldKeys(r.Ascend(ctx, bkey, ekey, errp), yield, errp)
+	}
+}
+
+// DescendByScopedField is the descending counterpart of AscendByScopedField over
+// the same in-scope value interval [beg, end), reversed (SPEC §7.6).
+func DescendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, beg, end *F, errp *error) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		tid, si, ok := s.scopedIndexFor(reflect.TypeFor[T](), scopeField, orderField, reflect.TypeFor[S](), reflect.TypeFor[F](), errp)
+		if !ok {
+			return
+		}
+		base := s.scopedScopePrefix(tid, si.name, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
+		bkey, ekey := scopedRange(base, si, beg, end)
+		yieldKeys(r.Descend(ctx, bkey, ekey, errp), yield, errp)
+	}
+}
+
+// ListByScopedField yields the keys of objects within scope whose orderField
+// equals value — a non-unique point lookup confined to one scope (SPEC §7.6).
+// Keys are ordered by object key.
+func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, value F, errp *error) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		tid, si, ok := s.scopedIndexFor(reflect.TypeFor[T](), scopeField, orderField, reflect.TypeFor[S](), reflect.TypeFor[F](), errp)
+		if !ok {
+			return
+		}
+		base := s.scopedScopePrefix(tid, si.name, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
+		enc := encodeReflect(si.orderKind, reflect.ValueOf(value))
+		bkey, ekey := kvutil.PrefixRange(base + enc + sep)
+		yieldKeys(r.Ascend(ctx, bkey, ekey, errp), yield, errp)
+	}
+}
+
+// scopedRange maps an in-scope [beg, end) order-value range to the kv key range,
+// starting from base (the scope's prefix, already ending in the separator). A
+// nil bound falls back to base's full prefix range, so the scan stays within the
+// scope. The inclusive-beg / exclusive-end argument is the same as globalRange.
+func scopedRange[F any](base string, si *scopedIndex, beg, end *F) (bkey, ekey string) {
+	bkey, ekey = kvutil.PrefixRange(base)
+	if beg != nil {
+		bkey = base + encodeReflect(si.orderKind, reflect.ValueOf(*beg))
+	}
+	if end != nil {
+		ekey = base + encodeReflect(si.orderKind, reflect.ValueOf(*end))
+	}
+	return bkey, ekey
+}
+
 // yieldKeys drives an index-entry range: it reads each entry's value (the object
 // key) and hands it to yield, stopping on a read error (reported via errp) or
 // when the caller stops. The underlying range (already bound to the caller's
