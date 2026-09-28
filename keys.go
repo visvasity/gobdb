@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-package kvgobs
+package gobdb
 
 // Key layout (SPEC §4). All records live under the Store's single keyspace, in
 // five type-namespaced classes. <tid> is the stable type id and <ix> the stable

@@ -1,11 +1,11 @@
-# kvgobs — Implementation Plan
+# gobdb — Implementation Plan
 
 **Status:** Implementation plan (v1)
-**Module:** `github.com/visvasity/kvgobs`
+**Module:** `github.com/visvasity/gobdb`
 **Companion:** [SPEC.md](./SPEC.md) (normative)
 **Last updated:** 2026-09-27
 
-This document describes *how* `kvgobs` is built and in *what order*. It is not
+This document describes *how* `gobdb` is built and in *what order*. It is not
 normative — [SPEC.md](./SPEC.md) is. The build is phase-gated: each phase
 compiles, ships with its own tests, and must satisfy a stated gate before the
 next begins. The ordering is **pure (reflection + encoding) → key layout →
@@ -19,9 +19,9 @@ early and everything else builds on it. **Pagination is deferred** (SPEC §12).
 ## 1. Package layout
 
 ```
-kvgobs/
+gobdb/
   doc.go        // package documentation (SPEC in prose)
-  kvgobs.go     // Store, New, Option, WithType, WithIndexField, WithScopedIndexField,
+  gobdb.go     // Store, New, Option, WithType, WithIndexField, WithScopedIndexField,
                 //   IndexDescriptor/IndexDesc/IndexChange/IndexChangeKind, errors
   plan.go       // reflection: per-type index plan, field validation & extraction, stable-id validation
   encode.go     // order-preserving base64 value encoder (+ typeName diagnostic)
@@ -36,7 +36,7 @@ kvgobs/
 
 ### go.mod housekeeping
 
-- Module `github.com/visvasity/kvgobs`; Go version matching the `kv`/`kvmemdb`
+- Module `github.com/visvasity/gobdb`; Go version matching the `kv`/`kvmemdb`
   requirement (currently `go 1.26.x`).
 - `require github.com/visvasity/kv`.
 - Add `github.com/visvasity/kvmemdb` as a **test** dependency (in-memory backend).

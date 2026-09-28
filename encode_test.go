@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-package kvgobs
+package gobdb
 
 import (
 	"math"

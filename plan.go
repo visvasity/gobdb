@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-package kvgobs
+package gobdb
 
 import (
 	"fmt"
@@ -255,7 +255,7 @@ func encodeReflect(kind fieldKind, fv reflect.Value) string {
 	case kindTime:
 		return encodeInt64(fv.Interface().(time.Time).UnixNano())
 	}
-	panic(fmt.Sprintf("kvgobs: unknown field kind %d", kind))
+	panic(fmt.Sprintf("gobdb: unknown field kind %d", kind))
 }
 
 // typeString names a type for diagnostics, falling back to a readable form for

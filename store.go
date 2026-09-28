@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-package kvgobs
+package gobdb
 
 import (
 	"context"
@@ -73,7 +73,7 @@ func Set[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string, val
 		return err
 	}
 	if value == nil {
-		return fmt.Errorf("kvgobs: nil value for key %q", key)
+		return fmt.Errorf("gobdb: nil value for key %q", key)
 	}
 	tp, err := s.planOf(reflect.TypeFor[T]())
 	if err != nil {
@@ -86,7 +86,7 @@ func Set[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string, val
 	// (never the old object) to drive stale-link removal.
 	entries := s.computeEntries(tp, reflect.ValueOf(value).Elem())
 	if err := kvutil.SetGob(ctx, rw, s.primaryKey(tid, key), value); err != nil {
-		return fmt.Errorf("kvgobs: write primary: %w", err)
+		return fmt.Errorf("gobdb: write primary: %w", err)
 	}
 	return s.reconcile(ctx, rw, tid, key, entries)
 }
@@ -113,16 +113,16 @@ func (s *Store) reconcile(ctx context.Context, rw kv.ReadWriter, tid, key string
 			continue
 		}
 		if err := rw.Delete(ctx, k); err != nil {
-			return fmt.Errorf("kvgobs: delete stale index key: %w", err)
+			return fmt.Errorf("gobdb: delete stale index key: %w", err)
 		}
 	}
 	for _, k := range newKeys {
 		if err := rw.Set(ctx, k, strings.NewReader(key)); err != nil {
-			return fmt.Errorf("kvgobs: write index key: %w", err)
+			return fmt.Errorf("gobdb: write index key: %w", err)
 		}
 	}
 	if err := s.putManifest(ctx, rw, tid, key, entries); err != nil {
-		return fmt.Errorf("kvgobs: write manifest: %w", err)
+		return fmt.Errorf("gobdb: write manifest: %w", err)
 	}
 	return nil
 }
@@ -167,11 +167,11 @@ func Delete[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string) 
 	}
 	for _, k := range s.indexKeys(tid, key, entries) {
 		if err := rw.Delete(ctx, k); err != nil {
-			return fmt.Errorf("kvgobs: delete index key: %w", err)
+			return fmt.Errorf("gobdb: delete index key: %w", err)
 		}
 	}
 	if err := rw.Delete(ctx, s.primaryKey(tid, key)); err != nil {
-		return fmt.Errorf("kvgobs: delete primary: %w", err)
+		return fmt.Errorf("gobdb: delete primary: %w", err)
 	}
 	return s.delManifest(ctx, rw, tid, key)
 }

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-package kvgobs
+package gobdb
 
 import (
 	"context"
@@ -12,7 +12,7 @@ import (
 )
 
 // newTestDB returns a fresh in-memory kv.Database for a test (SPEC §6, §11:
-// tests drive kvgobs over kv.DatabaseFrom(kvmemdb.New())).
+// tests drive gobdb over kv.DatabaseFrom(kvmemdb.New())).
 func newTestDB() kv.Database {
 	return kv.DatabaseFrom(kvmemdb.New())
 }

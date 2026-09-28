@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-package kvgobs
+package gobdb
 
 import (
 	"context"
@@ -195,7 +195,7 @@ func readValue(ctx context.Context, r kv.Reader, key string) (string, error) {
 }
 
 // sameStringSet reports whether a and b contain the same strings (order- and
-// duplicate-insensitive for the sorted-unique sets kvgobs produces).
+// duplicate-insensitive for the sorted-unique sets gobdb produces).
 func sameStringSet(a, b []string) bool {
 	as := append([]string(nil), a...)
 	bs := append([]string(nil), b...)

@@ -1,10 +1,10 @@
-# kvgobs — Auto-Indexed Gob Objects over kv
+# gobdb — Auto-Indexed Gob Objects over kv
 
 **Status:** Normative specification (v1 draft)
-**Module:** `github.com/visvasity/kvgobs`
+**Module:** `github.com/visvasity/gobdb`
 **Last updated:** 2026-09-27
 
-`kvgobs` stores gob-encoded objects under string keys in a
+`gobdb` stores gob-encoded objects under string keys in a
 `github.com/visvasity/kv` database and maintains **secondary indexes** for
 designated struct fields automatically. It supports **global** indexes (for
 listings across all objects of a type) and **account-scoped** indexes (for
@@ -216,7 +216,7 @@ internal (§9); the caller passes typed values, never bytes.
 
 ## 6. Consistency and transactions
 
-`kvgobs` operations split into two planes:
+`gobdb` operations split into two planes:
 
 **Data plane** — `Set`, `Get`, `Delete`, and all scans. Each takes a
 caller-supplied `kv.Reader` (reads) or `kv.ReadWriter` (writes):
@@ -484,7 +484,7 @@ future work (§12).
 ## 8. Go API
 
 ```go
-package kvgobs
+package gobdb
 
 import (
 	"context"
@@ -688,12 +688,12 @@ encoded component for a single, simple rule.
 
 ## 11. Relationship to other modules
 
-- **`kv`** — the sole persistence dependency; `kvgobs` uses its transactions,
+- **`kv`** — the sole persistence dependency; `gobdb` uses its transactions,
   snapshots, `Ranger`, and the `kvutil` gob/range helpers.
 - **`namedb`, `userdb`** — hand-maintain a fixed, bespoke index with the same
-  read-before-write discipline `kvgobs` generalizes; like them, `kvgobs`
+  read-before-write discipline `gobdb` generalizes; like them, `gobdb`
   data-plane operations take a caller `kv.Reader`/`kv.ReadWriter`.
-- **Application stores** — build domain collections on `kvgobs` by registering
+- **Application stores** — build domain collections on `gobdb` by registering
   the fields their sorted/equality listings need (global for staff-wide views,
   scoped for per-tenant views), instead of open-coding index maintenance.
   Authorization, tenancy, and domain rules remain the application's concern.

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-package kvgobs
+package gobdb
 
 import (
 	"context"
@@ -28,7 +28,7 @@ func encodingClass(k fieldKind) string {
 	case kindTime:
 		return "time"
 	}
-	panic(fmt.Sprintf("kvgobs: unknown field kind %d", k))
+	panic(fmt.Sprintf("gobdb: unknown field kind %d", k))
 }
 
 // sameEncoding reports whether two descriptors of the same index id encode
@@ -84,7 +84,7 @@ func (s *Store) buildDescriptor(tp *typePlan) *IndexDescriptor {
 func SyncIndexes(ctx context.Context, s *Store, db kv.Database, typeID string) error {
 	tp := s.planByTypeID(typeID)
 	if tp == nil {
-		return fmt.Errorf("kvgobs: SyncIndexes: unknown type id %q", typeID)
+		return fmt.Errorf("gobdb: SyncIndexes: unknown type id %q", typeID)
 	}
 	return kvutil.WithReadWriter(ctx, db, func(ctx context.Context, rw kv.ReadWriter) error {
 		return s.syncOne(ctx, rw, tp)
@@ -100,7 +100,7 @@ func (s *Store) planByTypeID(typeID string) *typePlan {
 // syncOne writes one type's baseline descriptor.
 func (s *Store) syncOne(ctx context.Context, rw kv.ReadWriter, tp *typePlan) error {
 	if err := s.putDescriptor(ctx, rw, tp.tid, s.buildDescriptor(tp)); err != nil {
-		return fmt.Errorf("kvgobs: sync descriptor for type id %q: %w", tp.tid, err)
+		return fmt.Errorf("gobdb: sync descriptor for type id %q: %w", tp.tid, err)
 	}
 	return nil
 }

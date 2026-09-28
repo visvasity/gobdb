@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-// Package kvgobs stores gob-encoded objects under caller-chosen string keys in a
+// Package gobdb stores gob-encoded objects under caller-chosen string keys in a
 // github.com/visvasity/kv database and maintains secondary indexes for designated
 // struct fields automatically. See SPEC.md for the normative specification.
 //
@@ -37,4 +37,4 @@
 // Set and Delete read that manifest — never the previously-stored object — to
 // remove stale index links, so the primary, its index entries, and its manifest
 // never drift, even after the registered index set changes.
-package kvgobs
+package gobdb

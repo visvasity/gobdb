@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-package kvgobs_test
+package gobdb_test
 
 import (
 	"context"
@@ -8,9 +8,9 @@ import (
 	"log"
 	"time"
 
+	"github.com/visvasity/gobdb"
 	"github.com/visvasity/kv"
 	"github.com/visvasity/kv/kvutil"
-	"github.com/visvasity/kvgobs"
 	"github.com/visvasity/kvmemdb"
 )
 
@@ -25,10 +25,10 @@ type Account struct {
 // Example shows registering a type with a global and a scoped index, storing
 // objects within the caller's transaction, and listing keys by an index.
 func Example() {
-	store, err := kvgobs.New("app/accounts",
-		kvgobs.WithType[Account]("account"),
-		kvgobs.WithIndexField[Account]("by_email", "Email"),
-		kvgobs.WithScopedIndexField[Account]("by_org_created", "OrgID", "CreatedAt"),
+	store, err := gobdb.New("app/accounts",
+		gobdb.WithType[Account]("account"),
+		gobdb.WithIndexField[Account]("by_email", "Email"),
+		gobdb.WithScopedIndexField[Account]("by_org_created", "OrgID", "CreatedAt"),
 	)
 	if err != nil {
 		log.Fatal(err)
@@ -46,7 +46,7 @@ func Example() {
 	// Store the accounts; each Set composes into the caller's transaction.
 	if err := kvutil.WithReadWriter(ctx, db, func(ctx context.Context, rw kv.ReadWriter) error {
 		for i := range accounts {
-			if err := kvgobs.Set(ctx, store, rw, accounts[i].ID, &accounts[i]); err != nil {
+			if err := gobdb.Set(ctx, store, rw, accounts[i].ID, &accounts[i]); err != nil {
 				return err
 			}
 		}
@@ -59,8 +59,8 @@ func Example() {
 		// All accounts, ordered by email.
 		fmt.Println("by email:")
 		var scanErr error
-		for key := range kvgobs.AscendByField[Account, string](ctx, store, r, "Email", nil, nil, &scanErr) {
-			acct, err := kvgobs.Get[Account](ctx, store, r, key)
+		for key := range gobdb.AscendByField[Account, string](ctx, store, r, "Email", nil, nil, &scanErr) {
+			acct, err := gobdb.Get[Account](ctx, store, r, key)
 			if err != nil {
 				return err
 			}
@@ -72,7 +72,7 @@ func Example() {
 
 		// Just the "acme" org's accounts, newest first.
 		fmt.Println("acme, newest first:")
-		for key := range kvgobs.DescendByScopedField[Account, string, time.Time](ctx, store, r, "OrgID", "CreatedAt", "acme", nil, nil, &scanErr) {
+		for key := range gobdb.DescendByScopedField[Account, string, time.Time](ctx, store, r, "OrgID", "CreatedAt", "acme", nil, nil, &scanErr) {
 			fmt.Printf("  %s\n", key)
 		}
 		return scanErr

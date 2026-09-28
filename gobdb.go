@@ -7,7 +7,7 @@
 // order-preserving encodings live in encode.go. The package overview is in
 // doc.go.
 
-package kvgobs
+package gobdb
 
 import (
 	"errors"
@@ -21,14 +21,14 @@ import (
 var (
 	// ErrInvalidKey indicates an empty key or a key containing a NUL byte
 	// (SPEC §2, §7.2).
-	ErrInvalidKey = errors.New("kvgobs: invalid key")
+	ErrInvalidKey = errors.New("gobdb: invalid key")
 	// ErrUnknownIndex indicates a scan named an index not registered for T, or
 	// the scan's F/S type parameters did not match the registered field types
 	// (SPEC §7.5, §7.6).
-	ErrUnknownIndex = errors.New("kvgobs: unknown index")
+	ErrUnknownIndex = errors.New("gobdb: unknown index")
 	// ErrUnregisteredType indicates a data-plane operation named a type that was
 	// not registered with WithType (SPEC §3.2, §7.2).
-	ErrUnregisteredType = errors.New("kvgobs: unregistered type")
+	ErrUnregisteredType = errors.New("gobdb: unregistered type")
 )
 
 // Store is configuration only: a single keyspace plus the reflection-derived
@@ -63,7 +63,7 @@ type Option func(*Store) error
 // fatal.
 func New(keyspace string, opts ...Option) (*Store, error) {
 	if keyspace == "" {
-		return nil, fmt.Errorf("kvgobs: keyspace cannot be empty")
+		return nil, fmt.Errorf("gobdb: keyspace cannot be empty")
 	}
 	s := &Store{
 		keyspace: strings.TrimSuffix(keyspace, "/"),
@@ -72,7 +72,7 @@ func New(keyspace string, opts ...Option) (*Store, error) {
 	}
 	for _, o := range opts {
 		if err := o(s); err != nil {
-			return nil, fmt.Errorf("kvgobs: %w", err)
+			return nil, fmt.Errorf("gobdb: %w", err)
 		}
 	}
 	return s, nil

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Visvasity LLC
 
-package kvgobs
+package gobdb
 
 import (
 	"context"
@@ -67,7 +67,7 @@ func Reindex(ctx context.Context, s *Store, db kv.Database, typeID string, opts 
 	}
 	tp := s.planByTypeID(typeID)
 	if tp == nil {
-		return fmt.Errorf("kvgobs: Reindex: unknown type id %q", typeID)
+		return fmt.Errorf("gobdb: Reindex: unknown type id %q", typeID)
 	}
 	return s.reindexType(ctx, db, tp, cfg.numObjectsPerTx)
 }
@@ -97,7 +97,7 @@ func (s *Store) reindexType(ctx context.Context, db kv.Database, tp *typePlan, b
 				key := strings.TrimPrefix(fk, primaryPrefix)
 				obj := reflect.New(tp.rtype) // *T
 				if err := gob.NewDecoder(vr).Decode(obj.Interface()); err != nil {
-					decErr = fmt.Errorf("kvgobs: reindex decode primary %q: %w", key, err)
+					decErr = fmt.Errorf("gobdb: reindex decode primary %q: %w", key, err)
 					break
 				}
 				items = append(items, item{key: key, entries: s.computeEntries(tp, obj.Elem())})
@@ -107,7 +107,7 @@ func (s *Store) reindexType(ctx context.Context, db kv.Database, tp *typePlan, b
 				}
 			}
 			if scanErr != nil {
-				return fmt.Errorf("kvgobs: reindex scan primaries: %w", scanErr)
+				return fmt.Errorf("gobdb: reindex scan primaries: %w", scanErr)
 			}
 			if decErr != nil {
 				return decErr
