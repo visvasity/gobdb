@@ -8,25 +8,96 @@ import (
 	"io"
 	"iter"
 	"reflect"
+	"strings"
 
 	"github.com/visvasity/kv"
 	"github.com/visvasity/kv/kvutil"
 )
 
-// All scans return object keys (SPEC §7.5): the index entry already holds the
-// key in its value, so a scan is a single contiguous range read that never
-// touches the objects. Callers materialize with Get under the scan's reader for
-// a consistent view (SPEC §6 item 4). Scans address an index by its source field
-// name(s); the store resolves that to the index (whose on-disk identity is a
-// stable id). New guarantees a field name resolves to at most one index (§7.1).
+// All scans return object keys (SPEC §7.5): a scan is a single contiguous range
+// read that never touches the objects. Callers materialize with Get under the
+// scan's reader for a consistent view (SPEC §6 item 4). Scans address an index by
+// its source field name(s); the store resolves that to the index (whose on-disk
+// identity is a stable id). New guarantees a field name resolves to at most one
+// index (§7.1).
+//
+// A scan recovers each object key without loading the index-entry value: the key
+// is the tail of the composite index key, after the order-preserving encoded
+// value(s) (which never contain the '+' separator, §9.3). When the reader also
+// implements keyRanger (an optional interface a backend may provide), the scan
+// uses AscendKeys/DescendKeys so the backend need not fetch values at all;
+// otherwise it falls back to Ascend/Descend, which yields values the scan ignores
+// (the object key is still stored in the value for that fallback and as a
+// self-describing record, SPEC §4 note 1).
 
-// readKey drains an index-entry value into the object key it holds.
+// keyRanger is the optional keys-only iteration interface (github.com/visvasity/kv
+// KeyRanger). It is declared locally so the fast path compiles regardless of the
+// kv version in use and engages, by structural typing, whenever the concrete
+// reader provides these methods.
+type keyRanger interface {
+	AscendKeys(ctx context.Context, beg, end string, errp *error) iter.Seq[string]
+	DescendKeys(ctx context.Context, beg, end string, errp *error) iter.Seq[string]
+}
+
+// readKey drains an index-entry value into the object key it holds (fallback path).
 func readKey(vr io.Reader) (string, error) {
 	b, err := io.ReadAll(vr)
 	if err != nil {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// objectKeyAfterBase recovers the object key from a composite index key: after
+// the base prefix comes one order-preserving encoded value (never containing
+// '+'), then '+', then the object key (which may itself contain '+'). It reports
+// false if fullKey is not shaped that way.
+func objectKeyAfterBase(fullKey, base string) (string, bool) {
+	rest, ok := strings.CutPrefix(fullKey, base)
+	if !ok {
+		return "", false
+	}
+	_, objKey, found := strings.Cut(rest, sep)
+	return objKey, found
+}
+
+// scanKeys drives one index range and yields each entry's object key. It prefers
+// the keys-only path (keyRanger, parsing the key from the composite key) and
+// falls back to a value-loading range (reading the object key from the entry
+// value). base is the index/scope prefix the encoded value(s) follow.
+func (s *Store) scanKeys(ctx context.Context, r kv.Reader, base, beg, end string, descend bool, yield func(string) bool, errp *error) {
+	if kr, ok := r.(keyRanger); ok {
+		seq := kr.AscendKeys(ctx, beg, end, errp)
+		if descend {
+			seq = kr.DescendKeys(ctx, beg, end, errp)
+		}
+		for fullKey := range seq {
+			objKey, ok := objectKeyAfterBase(fullKey, base)
+			if !ok {
+				*errp = fmt.Errorf("gobdb: malformed index key %q", fullKey)
+				return
+			}
+			if !yield(objKey) {
+				return
+			}
+		}
+		return
+	}
+
+	seq := r.Ascend(ctx, beg, end, errp)
+	if descend {
+		seq = r.Descend(ctx, beg, end, errp)
+	}
+	for _, vr := range seq {
+		key, err := readKey(vr)
+		if err != nil {
+			*errp = err
+			return
+		}
+		if !yield(key) {
+			return
+		}
+	}
 }
 
 // globalIndexForField resolves the global index whose source field is field on
@@ -89,7 +160,7 @@ func AscendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, fie
 			return
 		}
 		bkey, ekey := globalRange(s, tid, gi, beg, end)
-		yieldKeys(r.Ascend(ctx, bkey, ekey, errp), yield, errp)
+		s.scanKeys(ctx, r, s.globalIndexPrefix(tid, gi.id), bkey, ekey, false, yield, errp)
 	}
 }
 
@@ -103,7 +174,7 @@ func DescendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, fi
 			return
 		}
 		bkey, ekey := globalRange(s, tid, gi, beg, end)
-		yieldKeys(r.Descend(ctx, bkey, ekey, errp), yield, errp)
+		s.scanKeys(ctx, r, s.globalIndexPrefix(tid, gi.id), bkey, ekey, true, yield, errp)
 	}
 }
 
@@ -117,9 +188,10 @@ func ListByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, field
 			return
 		}
 		// Exact match: every such entry shares the prefix <index-prefix><enc>+.
+		prefix := s.globalIndexPrefix(tid, gi.id)
 		enc := encodeReflect(gi.kind, reflect.ValueOf(value))
-		bkey, ekey := kvutil.PrefixRange(s.globalIndexPrefix(tid, gi.id) + enc + sep)
-		yieldKeys(r.Ascend(ctx, bkey, ekey, errp), yield, errp)
+		bkey, ekey := kvutil.PrefixRange(prefix + enc + sep)
+		s.scanKeys(ctx, r, prefix, bkey, ekey, false, yield, errp)
 	}
 }
 
@@ -137,7 +209,7 @@ func AscendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r k
 		}
 		base := s.scopedScopePrefix(tid, si.id, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
 		bkey, ekey := scopedRange(base, si, beg, end)
-		yieldKeys(r.Ascend(ctx, bkey, ekey, errp), yield, errp)
+		s.scanKeys(ctx, r, base, bkey, ekey, false, yield, errp)
 	}
 }
 
@@ -151,7 +223,7 @@ func DescendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r 
 		}
 		base := s.scopedScopePrefix(tid, si.id, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
 		bkey, ekey := scopedRange(base, si, beg, end)
-		yieldKeys(r.Descend(ctx, bkey, ekey, errp), yield, errp)
+		s.scanKeys(ctx, r, base, bkey, ekey, true, yield, errp)
 	}
 }
 
@@ -167,7 +239,7 @@ func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.
 		base := s.scopedScopePrefix(tid, si.id, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
 		enc := encodeReflect(si.orderKind, reflect.ValueOf(value))
 		bkey, ekey := kvutil.PrefixRange(base + enc + sep)
-		yieldKeys(r.Ascend(ctx, bkey, ekey, errp), yield, errp)
+		s.scanKeys(ctx, r, base, bkey, ekey, false, yield, errp)
 	}
 }
 
@@ -203,21 +275,4 @@ func scopedRange[F any](base string, si *scopedIndex, beg, end *F) (bkey, ekey s
 		ekey = base + encodeReflect(si.orderKind, reflect.ValueOf(*end))
 	}
 	return bkey, ekey
-}
-
-// yieldKeys drives an index-entry range: it reads each entry's value (the object
-// key) and hands it to yield, stopping on a read error (reported via errp) or
-// when the caller stops. The underlying range (already bound to the caller's
-// context) reports kv errors through errp (matching kvutil.AscendGob).
-func yieldKeys(seq iter.Seq2[string, io.Reader], yield func(string) bool, errp *error) {
-	for _, vr := range seq {
-		key, err := readKey(vr)
-		if err != nil {
-			*errp = err
-			return
-		}
-		if !yield(key) {
-			return
-		}
-	}
 }

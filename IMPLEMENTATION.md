@@ -151,14 +151,20 @@ and scoped indexes — verified structurally after every mutation.
 
 **Build:** resolve the global index by its **source field name** (via the plan's
 `globalByField`; on-disk keys still use the index's stable id); encode `beg`/`end`
-(`*F`) to a byte range over `x/<tid>/<ix>/`; iterate and yield the key (from the
-index value); `DescendByField` reverses; `ListByField` is the single-value range.
-`field`/`F` validation → `*errp = ErrUnknownIndex`; kv/gob errors stop iteration
-via `errp`.
+(`*F`) to a byte range over `x/<tid>/<ix>/`; iterate and yield each object key,
+recovered by parsing it out of the composite index key (after the encoded value,
+which never contains `+`). A shared `scanKeys` prefers the keys-only path when the
+reader implements the `kv` `KeyRanger` optional interface (a locally-declared
+`keyRanger`, matched structurally, so it compiles against any kv version) and
+falls back to a value-loading range otherwise. `DescendByField` reverses;
+`ListByField` is the single-value range. `field`/`F` validation → `*errp =
+ErrUnknownIndex`; kv/gob errors stop iteration via `errp`.
 
 **Tests:** ascending/descending order matches field order; `[beg, end)` bounds;
 equality via `ListByField`; ties break by key; unindexed field / scoped-only field
-as global / `F` mismatch → `errp`; empty range; mid-iteration error propagation.
+as global / `F` mismatch → `errp`; empty range; mid-iteration error propagation;
+the keys-only fast path (via a test `keyRanger` wrapper) yields the same keys as
+the value path, including an object key containing `+`.
 
 **Gate:** global scans return keys in correct field order.
 

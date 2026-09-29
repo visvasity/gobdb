@@ -158,8 +158,15 @@ Notes:
    shorter encoding sorts before a longer one and prefix ordering
    (`enc("ab") < enc("abc")`) holds — the role NUL played, now printable. `+`
    never appears inside an `<enc(...)>` (base64 output), so component boundaries
-   are unambiguous. The object key is also stored in the index **value**, so a
-   keys-only scan need not parse it out.
+   are unambiguous. Because `<enc(...)>` never contains `+`, the trailing object
+   key is unambiguously recoverable from an index key alone — it is everything
+   after the encoded value component(s) (the first `+` for a global entry, the
+   second for a scoped one), even if the object key itself contains `+`. A scan
+   therefore does not need the value: when the reader supports keys-only iteration
+   (the `kv` `KeyRanger` optional interface), the scan avoids loading values
+   entirely and parses the key out; otherwise it falls back to a value-loading
+   range. The object key is **also** stored in the index value — the source for
+   that fallback and a self-describing record — so both paths yield the same key.
 2. `/` remains only as the fixed structural path separator between segments; it
    never appears inside an `<enc(...)>` value, a `<tid>`, or an `<ix>` (§9), so it
    is never confused with data. The scoped index needs no `<scope>~<order>`
@@ -344,9 +351,12 @@ primaries and manifests are type-namespaced (§3.2).
 
 ### 7.5 Global scans — return keys
 
-All scans return object **keys**, not decoded objects: the index entry already
-holds the key, so a scan is a single contiguous range read that never touches the
-objects. Callers materialize with `Get` (§7.3).
+All scans return object **keys**, not decoded objects: a scan is a single
+contiguous range read that never touches the objects, recovering each object key
+from the index key itself (§4 note 1). When the reader implements the `kv`
+`KeyRanger` optional interface, a scan iterates keys-only and loads no values;
+otherwise it falls back to a value-loading range. Callers materialize with `Get`
+(§7.3).
 
 - `AscendByField[T, F](ctx, s, r, field, beg, end, errp)` yields keys in
   **ascending** order of the global index whose source field is `field`, over the
