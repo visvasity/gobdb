@@ -10,7 +10,9 @@
 // performs no I/O; storage flows in per call. Every stored type is registered
 // with [WithType] under a caller-assigned, stable type id, and each index with
 // [WithIndexField] (global) or [WithScopedIndexField] (account-scoped) under a
-// stable index id. On-disk identity is decoupled from Go identifiers: the package
+// stable index id, or [WithIndex] (a name-addressed composite index over a tuple
+// of fields, optionally partial via a keep predicate). On-disk identity is
+// decoupled from Go identifiers: the package
 // path, type name, and field names never appear in keys, so renaming a type or
 // field, or moving a package, does not change the stored layout. Scans, however,
 // address an index by its source field name.

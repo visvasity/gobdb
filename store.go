@@ -48,6 +48,16 @@ func (s *Store) computeEntries(tp *typePlan, v reflect.Value) []manifestEntry {
 			Enc2:   encodeFieldValue(v, si.orderIndex, si.orderKind),
 		})
 	}
+	for _, ci := range tp.composites {
+		if ci.keep != nil && !ci.keep(v) {
+			continue // partial index: object excluded
+		}
+		encs := make([]string, len(ci.fields))
+		for i := range ci.fields {
+			encs[i] = encodeReflect(ci.kinds[i], v.FieldByIndex(ci.indices[i]))
+		}
+		entries = append(entries, manifestEntry{Composite: true, Index: ci.name, Encs: encs})
+	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Index < entries[j].Index })
 	return entries
 }

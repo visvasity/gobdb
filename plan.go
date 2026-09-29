@@ -49,17 +49,32 @@ type scopedIndex struct {
 	orderType  reflect.Type
 }
 
+// compositeIndex is a resolved composite index (SPEC §7.9): ordered by the tuple
+// of its fields (0..N of them), addressed by its stable name, and optionally
+// partial (keep != nil restricts membership). It generalizes the global index
+// (one field) and the scoped index (pin the leading field).
+type compositeIndex struct {
+	name    string
+	fields  []string                 // source field names, in order (may be empty)
+	indices [][]int                  // reflect field-index paths
+	kinds   []fieldKind              // per-field encoding kind
+	ftypes  []reflect.Type           // per-field Go type, for prefix-value validation
+	keep    func(reflect.Value) bool // nil == full index (no predicate)
+}
+
 // typePlan holds everything reflected once for a registered type T: its stable
-// on-disk id, its Go name (diagnostic), and the resolved indexes. Indexes are
-// keyed by stable index id (the on-disk identity) and also indexed by source
-// field(s) so scans can address them by field name (SPEC §7.5, §7.6). It is built
-// by New and never mutated afterward (SPEC §7.1).
+// on-disk id, its Go name (diagnostic), and the resolved indexes. Global and
+// scoped indexes are keyed by stable id and also by source field(s) so scans can
+// address them by field name (SPEC §7.5, §7.6); composite indexes are keyed by
+// stable name and addressed by name (SPEC §7.9). It is built by New and never
+// mutated afterward (SPEC §7.1).
 type typePlan struct {
-	rtype   reflect.Type
-	goType  string // Go fully-qualified name (PkgPath + "." + Name), diagnostic
-	tid     string // stable, caller-assigned type id (the on-disk namespace)
-	globals map[string]*globalIndex
-	scopeds map[string]*scopedIndex
+	rtype      reflect.Type
+	goType     string // Go fully-qualified name (PkgPath + "." + Name), diagnostic
+	tid        string // stable, caller-assigned type id (the on-disk namespace)
+	globals    map[string]*globalIndex
+	scopeds    map[string]*scopedIndex
+	composites map[string]*compositeIndex
 
 	// globalByField resolves a global scan's field name to its index; scopedByPair
 	// resolves a scoped scan's (scopeField, orderField) to its index. New enforces
@@ -68,12 +83,16 @@ type typePlan struct {
 	scopedByPair  map[[2]string]*scopedIndex
 }
 
-// hasIndexID reports whether id is already used by a global or scoped index.
+// hasIndexID reports whether id is already used by any index (global, scoped, or
+// composite) — index ids share one namespace within a type.
 func (tp *typePlan) hasIndexID(id string) bool {
 	if _, ok := tp.globals[id]; ok {
 		return true
 	}
-	_, ok := tp.scopeds[id]
+	if _, ok := tp.scopeds[id]; ok {
+		return true
+	}
+	_, ok := tp.composites[id]
 	return ok
 }
 
@@ -145,6 +164,7 @@ func (s *Store) registerType(t reflect.Type, typeID string) (*typePlan, error) {
 		tid:           typeID,
 		globals:       make(map[string]*globalIndex),
 		scopeds:       make(map[string]*scopedIndex),
+		composites:    make(map[string]*compositeIndex),
 		globalByField: make(map[string]*globalIndex),
 		scopedByPair:  make(map[[2]string]*scopedIndex),
 	}
@@ -161,6 +181,34 @@ func (s *Store) registeredPlan(t reflect.Type) (*typePlan, error) {
 		return nil, fmt.Errorf("type %s must be registered with WithType before indexing it", typeString(t))
 	}
 	return tp, nil
+}
+
+// addComposite registers a resolved composite index, rejecting a duplicate index
+// id (the id namespace is shared across all index kinds, SPEC §7.1, §7.9).
+func (tp *typePlan) addComposite(ci *compositeIndex) error {
+	if tp.hasIndexID(ci.name) {
+		return fmt.Errorf("duplicate index id %q on type %q", ci.name, tp.tid)
+	}
+	tp.composites[ci.name] = ci
+	return nil
+}
+
+// resolveComposite validates and resolves a composite index (stable name, keep
+// predicate, and 0..N source fields, each indexable per SPEC §5). keep may be nil
+// for a full (non-partial) composite index.
+func (tp *typePlan) resolveComposite(name string, keep func(reflect.Value) bool, fields []string) (*compositeIndex, error) {
+	ci := &compositeIndex{name: name, keep: keep}
+	for _, f := range fields {
+		sf, kind, err := resolveField(tp.rtype, f)
+		if err != nil {
+			return nil, err
+		}
+		ci.fields = append(ci.fields, f)
+		ci.indices = append(ci.indices, sf.Index)
+		ci.kinds = append(ci.kinds, kind)
+		ci.ftypes = append(ci.ftypes, sf.Type)
+	}
+	return ci, nil
 }
 
 // resolveGlobal validates and resolves a global index (stable id, source field).

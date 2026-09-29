@@ -4,6 +4,7 @@ package gobdb
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/visvasity/kv"
@@ -72,10 +73,8 @@ func TestBuildDescriptorCanonical(t *testing.T) {
 	if want := []string{"by_acct_created", "by_name", "by_seq"}; !equalSlice(got, want) {
 		t.Errorf("index ids = %v, want %v (sorted)", got, want)
 	}
-	for i := range d1.Indexes {
-		if d1.Indexes[i] != d2.Indexes[i] {
-			t.Errorf("descriptor not canonical at %d: %+v vs %+v", i, d1.Indexes[i], d2.Indexes[i])
-		}
+	if !reflect.DeepEqual(d1.Indexes, d2.Indexes) {
+		t.Errorf("descriptor not canonical:\n d1=%+v\n d2=%+v", d1.Indexes, d2.Indexes)
 	}
 }
 

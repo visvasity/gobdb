@@ -141,6 +141,7 @@ trailing `/` is ignored), in five type-namespaced classes:
 | primary | `<ks>/o/<tid>/<key>` | `T` | the object — enumerable per type (§7.8) |
 | global index | `<ks>/x/<tid>/<ix>/<enc>+<key>` | `<key>` | ordered listing across all `T` |
 | scoped index | `<ks>/s/<tid>/<ix>/<enc(sv)>+<enc(ov)>+<key>` | `<key>` | within scope value `<enc(sv)>`, ordered by the order field |
+| composite index | `<ks>/i/<tid>/<name>/<enc(f1)>+…+<enc(fN)>+<key>` | `<key>` | ordered by the field tuple; partial (§7.9) |
 | manifest | `<ks>/m/<tid>/<key>` | `[]manifestEntry` | the exact index entries object `<key>` currently occupies (compact components; §note 3) |
 | metadata | `<ks>/meta/<tid>` | `IndexDescriptor` | the type's registered indexes, for evolution detection |
 
@@ -489,6 +490,46 @@ maintenance windows. Resumable/throttled backfills, orphan GC, build-state gatin
 (so scans never read a partially-built index), and staged online rollout are
 future work (§12).
 
+### 7.9 Composite and partial indexes
+
+`WithIndex[T](name, keep, fields...)` registers a **composite index** addressed by
+its stable `name`: entries are ordered by the **tuple** of the named fields (0..N
+of them, each an indexable type per §5), then by object key. It generalizes the
+other kinds — one field is a global index, and pinning the leading field is a
+scoped index — and it is **partial** when `keep` is non-nil: an object is indexed
+only when `keep(obj)` is true.
+
+- **On-disk:** `<ks>/i/<tid>/<name>/<enc(f1)>+…+<enc(fN)>+<key>` → `<key>`. With
+  zero fields it degenerates to `<ks>/i/<tid>/<name>/<key>` — a **membership**
+  index (the set of objects where `keep` holds, ordered by key).
+- **Maintenance:** a composite index emits (at most) one manifest entry per
+  object, gated by `keep`, so overwrite/`Delete`/`Reindex` keep it up to date by
+  the same manifest diff as every other index — including an object **entering** or
+  **leaving** the index as `keep` flips on overwrite, with no decode of the old
+  object.
+- **Scans** (§7.9 read side): `AscendByIndex[T](ctx, s, r, name, errp, prefix...)`
+  and `DescendByIndex` take a **leading-field equality prefix** of `0..N` values,
+  each matching its field's Go type (validated at scan time; `ErrUnknownIndex` on
+  a bad arity or type). Providing `k` values pins `f1..fk` and enumerates the
+  remaining fields in order; providing `0` scans the whole index, `N` an exact
+  tuple. The scan is confined to the pinned prefix's sub-range (the same isolation
+  property as scoped scans, §7.6) and needs no value load (the object key is parsed
+  from the composite key past the `N-k` remaining encoded components; §4 note 1).
+  Composite scans are **prefix-equality + open tail** — they do **not** range the
+  first unpinned field; use the typed `AscendByField` (§7.5) for value ranges.
+
+`keep` **MUST** be a pure function of the object's stored fields (no clock or
+external state), or the index drifts (a membership decision could change without a
+write, which stale removal cannot detect). Because `keep` is compiled Go, it is
+**not serializable** and therefore **not coordinated across mixed binary
+versions**: a *stable* predicate rolls out like any deploy (both versions make the
+same decision, so the index stays consistent), but *changing* a predicate is an
+index-definition change — a maintenance-window `Reindex` with reads gated, like a
+re-type (§6, §7.8). `CheckIndexes` records a composite index's field encoding
+classes and whether it is `Filtered`, so it detects arity/type/filtered changes,
+but **not a predicate-logic change** (the logic is opaque); change the field set or
+reindex manually when the predicate's meaning changes.
+
 ---
 
 ## 8. Go API
@@ -531,6 +572,11 @@ func WithIndexField[T any](indexID, field string) Option
 // MUST be as above.
 func WithScopedIndexField[T any](indexID, scopeField, orderField string) Option
 
+// WithIndex registers a composite index named name, ordered by the tuple of the
+// listed fields (0..N), partial when keep is non-nil (keep MUST be a pure function
+// of stored fields). Addressed by name via AscendByIndex/DescendByIndex. (§7.9)
+func WithIndex[T any](name string, keep func(*T) bool, fields ...string) Option
+
 // ---- Data plane: composed into the caller's transaction ----
 
 func Set[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string, value *T) error
@@ -546,6 +592,11 @@ func ListByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, field
 func AscendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, beg, end *F, errp *error) iter.Seq[string]
 func DescendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, beg, end *F, errp *error) iter.Seq[string]
 func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.Reader, scopeField, orderField string, scope S, value F, errp *error) iter.Seq[string]
+
+// Composite scans return object keys under a leading-field equality prefix
+// (0..N values, each matching its field type); errp precedes the variadic prefix.
+func AscendByIndex[T any](ctx context.Context, s *Store, r kv.Reader, name string, errp *error, prefix ...any) iter.Seq[string]
+func DescendByIndex[T any](ctx context.Context, s *Store, r kv.Reader, name string, errp *error, prefix ...any) iter.Seq[string]
 
 // ---- Maintenance plane: manages its own transactions via db ----
 
@@ -589,6 +640,12 @@ type IndexDesc struct {
 	ScopeType  string // encoding class of the scope field: "string"|"int"|"uint"|"time"
 	OrderField string // Go source field name, diagnostic
 	OrderType  string // encoding class of the order field: "string"|"int"|"uint"|"time"
+
+	// Composite indexes (§7.9).
+	Composite  bool
+	Fields     []string // source field names, in order, diagnostic
+	FieldTypes []string // per-field encoding class (drives re-type detection)
+	Filtered   bool     // the index carries a keep predicate (partial)
 }
 
 // IndexChangeKind classifies a detected index difference.

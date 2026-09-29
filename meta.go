@@ -36,15 +36,32 @@ func encodingClass(k fieldKind) string {
 // ignores the source field names, so renaming a source field (same value, same
 // encoding) is not reported as a change and needs no reindex (SPEC §7.7).
 func sameEncoding(a, b IndexDesc) bool {
+	if a.Composite != b.Composite {
+		return false
+	}
+	if a.Composite {
+		// Field-name changes are diagnostic; a change of arity, encoding class, or
+		// filtered-ness is a rebuild. A predicate *logic* change is not visible here
+		// (SPEC §7.9) — bump a field or use a manual Reindex.
+		return a.Filtered == b.Filtered && slices.Equal(a.FieldTypes, b.FieldTypes)
+	}
 	return a.Scoped == b.Scoped && a.ScopeType == b.ScopeType && a.OrderType == b.OrderType
 }
 
 // descTypes renders an index's encoding class(es) for a human-readable detail.
 func descTypes(d IndexDesc) string {
-	if d.Scoped {
+	switch {
+	case d.Composite:
+		s := "(" + strings.Join(d.FieldTypes, ",") + ")"
+		if d.Filtered {
+			s += " partial"
+		}
+		return s
+	case d.Scoped:
 		return d.ScopeType + "/" + d.OrderType
+	default:
+		return d.OrderType
 	}
-	return d.OrderType
 }
 
 // buildDescriptor builds the canonical IndexDescriptor for a registered type from
@@ -68,6 +85,19 @@ func (s *Store) buildDescriptor(tp *typePlan) *IndexDescriptor {
 			ScopeType:  encodingClass(si.scopeKind),
 			OrderField: si.orderField,
 			OrderType:  encodingClass(si.orderKind),
+		})
+	}
+	for _, ci := range tp.composites {
+		fieldTypes := make([]string, len(ci.kinds))
+		for i, k := range ci.kinds {
+			fieldTypes[i] = encodingClass(k)
+		}
+		descs = append(descs, IndexDesc{
+			Index:      ci.name,
+			Composite:  true,
+			Fields:     slices.Clone(ci.fields),
+			FieldTypes: fieldTypes,
+			Filtered:   ci.keep != nil,
 		})
 	}
 	sort.Slice(descs, func(i, j int) bool { return descs[i].Index < descs[j].Index })

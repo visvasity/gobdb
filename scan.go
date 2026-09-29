@@ -52,27 +52,34 @@ func readKey(vr io.Reader) (string, error) {
 // the base prefix comes one order-preserving encoded value (never containing
 // '+'), then '+', then the object key (which may itself contain '+'). It reports
 // false if fullKey is not shaped that way.
-func objectKeyAfterBase(fullKey, base string) (string, bool) {
+func objectKeyAfter(fullKey, base string, nSkip int) (string, bool) {
 	rest, ok := strings.CutPrefix(fullKey, base)
 	if !ok {
 		return "", false
 	}
-	_, objKey, found := strings.Cut(rest, sep)
-	return objKey, found
+	for i := 0; i < nSkip; i++ {
+		_, after, found := strings.Cut(rest, sep)
+		if !found {
+			return "", false
+		}
+		rest = after
+	}
+	return rest, true
 }
 
 // scanKeys drives one index range and yields each entry's object key. It prefers
 // the keys-only path (keyRanger, parsing the key from the composite key) and
 // falls back to a value-loading range (reading the object key from the entry
-// value). base is the index/scope prefix the encoded value(s) follow.
-func (s *Store) scanKeys(ctx context.Context, r kv.Reader, base, beg, end string, descend bool, yield func(string) bool, errp *error) {
+// value). base is the prefix the encoded value(s) follow, and nSkip is how many
+// '+'-separated encoded components remain between base and the object key.
+func (s *Store) scanKeys(ctx context.Context, r kv.Reader, base, beg, end string, nSkip int, descend bool, yield func(string) bool, errp *error) {
 	if kr, ok := r.(keyRanger); ok {
 		seq := kr.AscendKeys(ctx, beg, end, errp)
 		if descend {
 			seq = kr.DescendKeys(ctx, beg, end, errp)
 		}
 		for fullKey := range seq {
-			objKey, ok := objectKeyAfterBase(fullKey, base)
+			objKey, ok := objectKeyAfter(fullKey, base, nSkip)
 			if !ok {
 				*errp = fmt.Errorf("gobdb: malformed index key %q", fullKey)
 				return
@@ -160,7 +167,7 @@ func AscendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, fie
 			return
 		}
 		bkey, ekey := globalRange(s, tid, gi, beg, end)
-		s.scanKeys(ctx, r, s.globalIndexPrefix(tid, gi.id), bkey, ekey, false, yield, errp)
+		s.scanKeys(ctx, r, s.globalIndexPrefix(tid, gi.id), bkey, ekey, 1, false, yield, errp)
 	}
 }
 
@@ -174,7 +181,7 @@ func DescendByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, fi
 			return
 		}
 		bkey, ekey := globalRange(s, tid, gi, beg, end)
-		s.scanKeys(ctx, r, s.globalIndexPrefix(tid, gi.id), bkey, ekey, true, yield, errp)
+		s.scanKeys(ctx, r, s.globalIndexPrefix(tid, gi.id), bkey, ekey, 1, true, yield, errp)
 	}
 }
 
@@ -191,7 +198,7 @@ func ListByField[T any, F any](ctx context.Context, s *Store, r kv.Reader, field
 		prefix := s.globalIndexPrefix(tid, gi.id)
 		enc := encodeReflect(gi.kind, reflect.ValueOf(value))
 		bkey, ekey := kvutil.PrefixRange(prefix + enc + sep)
-		s.scanKeys(ctx, r, prefix, bkey, ekey, false, yield, errp)
+		s.scanKeys(ctx, r, prefix, bkey, ekey, 1, false, yield, errp)
 	}
 }
 
@@ -209,7 +216,7 @@ func AscendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r k
 		}
 		base := s.scopedScopePrefix(tid, si.id, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
 		bkey, ekey := scopedRange(base, si, beg, end)
-		s.scanKeys(ctx, r, base, bkey, ekey, false, yield, errp)
+		s.scanKeys(ctx, r, base, bkey, ekey, 1, false, yield, errp)
 	}
 }
 
@@ -223,7 +230,7 @@ func DescendByScopedField[T any, S any, F any](ctx context.Context, s *Store, r 
 		}
 		base := s.scopedScopePrefix(tid, si.id, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
 		bkey, ekey := scopedRange(base, si, beg, end)
-		s.scanKeys(ctx, r, base, bkey, ekey, true, yield, errp)
+		s.scanKeys(ctx, r, base, bkey, ekey, 1, true, yield, errp)
 	}
 }
 
@@ -239,7 +246,90 @@ func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.
 		base := s.scopedScopePrefix(tid, si.id, encodeReflect(si.scopeKind, reflect.ValueOf(scope)))
 		enc := encodeReflect(si.orderKind, reflect.ValueOf(value))
 		bkey, ekey := kvutil.PrefixRange(base + enc + sep)
-		s.scanKeys(ctx, r, base, bkey, ekey, false, yield, errp)
+		s.scanKeys(ctx, r, base, bkey, ekey, 1, false, yield, errp)
+	}
+}
+
+// compositeIndexFor resolves the composite index named on type t. It reports
+// ErrUnknownIndex (into errp) when the type is unregistered or has no such
+// composite index (SPEC §7.9).
+func (s *Store) compositeIndexFor(t reflect.Type, name string, errp *error) (string, *compositeIndex, bool) {
+	tp := s.plans[t]
+	if tp == nil {
+		*errp = fmt.Errorf("%w: type %s is not registered", ErrUnknownIndex, typeString(t))
+		return "", nil, false
+	}
+	ci := tp.composites[name]
+	if ci == nil {
+		*errp = fmt.Errorf("%w: no composite index %q on type %q", ErrUnknownIndex, name, tp.tid)
+		return "", nil, false
+	}
+	return tp.tid, ci, true
+}
+
+// compositePrefix builds the scan base for a composite index from a leading-field
+// equality prefix (0..N values, each matching its field's Go type), and returns
+// the number of encoded components still between the base and the object key. It
+// reports ErrUnknownIndex (into errp) on too many values or a type mismatch (SPEC
+// §7.9).
+func (s *Store) compositePrefix(tid string, ci *compositeIndex, prefix []any, errp *error) (base string, nSkip int, ok bool) {
+	if len(prefix) > len(ci.fields) {
+		*errp = fmt.Errorf("%w: composite index %q on type %q has %d field(s) but got %d prefix value(s)", ErrUnknownIndex, ci.name, tid, len(ci.fields), len(prefix))
+		return "", 0, false
+	}
+	var b strings.Builder
+	b.WriteString(s.compositeIndexPrefix(tid, ci.name))
+	for i, pv := range prefix {
+		rv := reflect.ValueOf(pv)
+		if !rv.IsValid() || rv.Type() != ci.ftypes[i] {
+			got := "nil"
+			if rv.IsValid() {
+				got = rv.Type().String()
+			}
+			*errp = fmt.Errorf("%w: composite index %q field %q is %s, got %s", ErrUnknownIndex, ci.name, ci.fields[i], ci.ftypes[i], got)
+			return "", 0, false
+		}
+		b.WriteString(encodeReflect(ci.kinds[i], rv))
+		b.WriteString(sep)
+	}
+	return b.String(), len(ci.fields) - len(prefix), true
+}
+
+// AscendByIndex yields the keys of objects in a composite index named name, in
+// ascending order of the index's field tuple, restricted to entries whose leading
+// fields equal the given prefix values (0..N of them; the remaining fields are
+// unbounded). It never reads outside that prefix's sub-range. On an unregistered
+// index, too many prefix values, or a prefix-value type mismatch it yields nothing
+// and sets *errp to ErrUnknownIndex (SPEC §7.9).
+func AscendByIndex[T any](ctx context.Context, s *Store, r kv.Reader, name string, errp *error, prefix ...any) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		tid, ci, ok := s.compositeIndexFor(reflect.TypeFor[T](), name, errp)
+		if !ok {
+			return
+		}
+		base, nSkip, ok := s.compositePrefix(tid, ci, prefix, errp)
+		if !ok {
+			return
+		}
+		beg, end := kvutil.PrefixRange(base)
+		s.scanKeys(ctx, r, base, beg, end, nSkip, false, yield, errp)
+	}
+}
+
+// DescendByIndex is the descending counterpart of AscendByIndex over the same
+// pinned prefix's sub-range (SPEC §7.9).
+func DescendByIndex[T any](ctx context.Context, s *Store, r kv.Reader, name string, errp *error, prefix ...any) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		tid, ci, ok := s.compositeIndexFor(reflect.TypeFor[T](), name, errp)
+		if !ok {
+			return
+		}
+		base, nSkip, ok := s.compositePrefix(tid, ci, prefix, errp)
+		if !ok {
+			return
+		}
+		beg, end := kvutil.PrefixRange(base)
+		s.scanKeys(ctx, r, base, beg, end, nSkip, true, yield, errp)
 	}
 }
 

@@ -28,7 +28,7 @@ gobdb/
   keys.go       // key builders (primary, global index, scoped index, manifest, meta)
   records.go    // on-disk gob records: manifest ([]manifestEntry), descriptor
   store.go      // data plane: Set, Get, Delete
-  scan.go       // data plane: Ascend/Descend/List ByField and ByScopedField (keys)
+  scan.go       // data plane: Ascend/Descend/List ByField, ByScopedField, and composite ByIndex (keys)
   meta.go       // maintenance: descriptor build, CheckIndexes, SyncIndexes
   reindex.go    // maintenance: Reindex
   *_test.go     // tests, grouped per phase
@@ -52,6 +52,7 @@ Everything under one keyspace `<ks>`, type-namespaced:
 | primary | `<ks>/o/<tid>/<key>` | `T` |
 | global index | `<ks>/x/<tid>/<ix>/<enc>+<key>` | `<key>` |
 | scoped index | `<ks>/s/<tid>/<ix>/<enc(sv)>+<enc(ov)>+<key>` | `<key>` |
+| composite index | `<ks>/i/<tid>/<name>/<enc(f1)>+…+<enc(fN)>+<key>` | `<key>` (partial; SPEC §7.9) |
 | manifest | `<ks>/m/<tid>/<key>` | `[]manifestEntry` (compact components of the index keys this object occupies; SPEC §4 note 3) |
 | metadata | `<ks>/meta/<tid>` | `IndexDescriptor` |
 

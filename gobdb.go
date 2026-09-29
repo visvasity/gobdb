@@ -143,6 +143,48 @@ func WithScopedIndexField[T any](indexID, scopeField, orderField string) Option 
 	}
 }
 
+// WithIndex registers a composite index (of type T) under the stable name: object
+// keys are ordered by the tuple of the named exported fields (0..N of them, each
+// of an indexable type per SPEC §5), and — if keep is non-nil — only objects for
+// which keep returns true are indexed (a partial index, SPEC §7.9). name MUST be
+// key-safe and unique within T. T must already be registered with WithType.
+//
+// keep MUST be a pure function of the object's stored fields (no time or external
+// state), or the index can drift. Because keep is compiled Go, changing it is not
+// coordinated across mixed binary versions: a stable predicate rolls out normally,
+// but a changed one is a maintenance-window Reindex (SPEC §6, §7.9).
+//
+// The index is addressed by name with AscendByIndex/DescendByIndex, which pin a
+// leading-field prefix and enumerate the ordered tail (SPEC §7.9).
+func WithIndex[T any](name string, keep func(*T) bool, fields ...string) Option {
+	return func(s *Store) error {
+		tp, err := s.registeredPlan(reflect.TypeFor[T]())
+		if err != nil {
+			return err
+		}
+		if err := validateID("index", name); err != nil {
+			return err
+		}
+		ci, err := tp.resolveComposite(name, wrapKeep(keep), fields)
+		if err != nil {
+			return err
+		}
+		return tp.addComposite(ci)
+	}
+}
+
+// wrapKeep type-erases a user predicate func(*T) bool into func(reflect.Value)
+// bool over an (addressable) struct value; a nil predicate yields nil (full
+// index).
+func wrapKeep[T any](keep func(*T) bool) func(reflect.Value) bool {
+	if keep == nil {
+		return nil
+	}
+	return func(v reflect.Value) bool {
+		return keep(v.Addr().Interface().(*T))
+	}
+}
+
 // IndexDescriptor is the persisted description of a type's registered indexes,
 // used to detect index evolution across an upgrade (SPEC §7.7, §8). It is keyed
 // on disk by the stable type id.
@@ -166,6 +208,12 @@ type IndexDesc struct {
 	ScopeType  string // encoding class of the scope field: "string"|"int"|"uint"|"time"
 	OrderField string // Go source field name, diagnostic
 	OrderType  string // encoding class of the order field: "string"|"int"|"uint"|"time"
+
+	// Composite indexes (SPEC §7.9).
+	Composite  bool
+	Fields     []string // source field names, in order, diagnostic
+	FieldTypes []string // per-field encoding class (drives re-type detection)
+	Filtered   bool     // true if the index carries a keep predicate (partial)
 }
 
 // IndexChangeKind classifies a detected index difference (SPEC §8).

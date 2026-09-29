@@ -92,10 +92,11 @@ func consistencyProblems[T any](t *testing.T, s *Store, db kv.Database) []string
 			t.Fatalf("scan primaries: %v", perr)
 		}
 
-		// 2. Reverse pass over index entries (global then scoped).
+		// 2. Reverse pass over index entries (global, scoped, composite).
 		for _, prefix := range []string{
 			s.keyspace + classGlobal + tid + "/",
 			s.keyspace + classScoped + tid + "/",
+			s.keyspace + classComposite + tid + "/",
 		} {
 			var ierr error
 			ibeg, iend := kvutil.PrefixRange(prefix)

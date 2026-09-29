@@ -21,20 +21,26 @@ const descriptorVersion = 1
 // by indexKey, which supplies the redundant <ks>/<class>/<tid>/ prefix and the
 // repeated +<key> suffix from context, so none of that is persisted.
 type manifestEntry struct {
-	Scoped bool   // false: global index; true: scoped index
-	Index  string // stable index id
-	Enc    string // <enc> (global) or <enc(sv)> (scoped)
-	Enc2   string // "" (global) or <enc(ov)> (scoped)
+	Scoped    bool     // global/scoped: true == scoped index
+	Composite bool     // true == composite index (SPEC §7.9); Encs holds its values
+	Index     string   // stable index id / name
+	Enc       string   // <enc> (global) or <enc(sv)> (scoped)
+	Enc2      string   // "" (global) or <enc(ov)> (scoped)
+	Encs      []string // composite: the encoded field values, in order
 }
 
 // indexKey reconstructs the full storage key of one manifest entry for object
 // key of type tid (SPEC §4 note 3). It is the inverse of recording the entry:
 // the same components always rebuild the same key that was written.
 func (s *Store) indexKey(tid, key string, e manifestEntry) string {
-	if e.Scoped {
+	switch {
+	case e.Composite:
+		return s.compositeIndexKey(tid, e.Index, e.Encs, key)
+	case e.Scoped:
 		return s.scopedIndexKey(tid, e.Index, e.Enc, e.Enc2, key)
+	default:
+		return s.globalIndexKey(tid, e.Index, e.Enc, key)
 	}
-	return s.globalIndexKey(tid, e.Index, e.Enc, key)
 }
 
 // indexKeys reconstructs the full index keys of an object from its manifest
