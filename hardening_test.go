@@ -21,12 +21,48 @@ import (
 // 8 gate).
 func TestRandomizedInvariants(t *testing.T) {
 	db := newTestDB()
-	s := indexedStore(t) // "obj": by_name, by_seq, by_acct_created
+	// Scalar indexes plus a global multi-value index (Tags) and a scoped multi-value
+	// index (Events within AccountID), so the fuzzer stresses per-element add/remove
+	// and dedup under random Set/Delete/Reindex as well (SPEC §7.10).
+	s, err := New("app",
+		WithType[planObj]("obj"),
+		WithField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_seq", "Seq"),
+		WithScopedField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithSliceField[planObj]("by_tag", "Tags"),
+		WithScopedSliceField[planObj]("by_event", "AccountID", "Events"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rng := rand.New(rand.NewSource(1))
 
 	keys := []string{"a", "b", "c", "d", "e"}
 	accounts := []string{"acctA", "acctB", "acctC"}
 	names := []string{"x", "y", "z"}
+	tagPool := []string{"red", "green", "blue"}
+
+	// randTags builds a random tag subset that MAY repeat an element, to exercise
+	// per-element dedup; randEvents does the same for the scoped order field.
+	randTags := func() []string {
+		var tags []string
+		for _, tg := range tagPool {
+			if rng.Intn(2) == 0 {
+				tags = append(tags, tg)
+			}
+		}
+		if len(tags) > 0 && rng.Intn(3) == 0 {
+			tags = append(tags, tags[rng.Intn(len(tags))]) // inject a duplicate
+		}
+		return tags
+	}
+	randEvents := func() []time.Time {
+		var events []time.Time
+		for j := rng.Intn(3); j > 0; j-- {
+			events = append(events, time.Unix(rng.Int63n(5), 0)) // small pool → repeats
+		}
+		return events
+	}
 
 	for i := 0; i < 400; i++ {
 		key := keys[rng.Intn(len(keys))]
@@ -41,6 +77,8 @@ func TestRandomizedInvariants(t *testing.T) {
 				CreatedAt: time.Unix(rng.Int63n(100), 0),
 				Seq:       rng.Int63n(50),
 				Name:      names[rng.Intn(len(names))],
+				Tags:      randTags(),
+				Events:    randEvents(),
 			}
 			withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
 				return Set(ctx, s, rw, key, obj)
@@ -61,16 +99,22 @@ func TestRandomizedInvariants(t *testing.T) {
 	reindex(t, db, reduced, "obj")
 	checkConsistency[planObj](t, reduced, db)
 
-	// The dropped indexes' entries must be gone.
+	// The dropped indexes' entries must be gone — including the global multi-value
+	// by_tag index (every per-element entry removed by the reduced-plan reindex).
 	tid := tidOf[planObj](reduced)
 	withR(t, db, func(ctx context.Context, r kv.Reader) error {
-		beg, end := kvutil.PrefixRange(reduced.keyspace + classGlobal + tid + "/by_seq/")
-		var serr error
-		for range r.Ascend(ctx, beg, end, &serr) {
-			t.Errorf("by_seq entry survived reindex under reduced plan")
-			break
+		for _, ix := range []string{"by_seq", "by_tag"} {
+			beg, end := kvutil.PrefixRange(reduced.keyspace + classGlobal + tid + "/" + ix + "/")
+			var serr error
+			for range r.Ascend(ctx, beg, end, &serr) {
+				t.Errorf("%s entry survived reindex under reduced plan", ix)
+				break
+			}
+			if serr != nil {
+				return serr
+			}
 		}
-		return serr
+		return nil
 	})
 }
 

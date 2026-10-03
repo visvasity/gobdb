@@ -227,3 +227,39 @@ func TestSliceByteField(t *testing.T) {
 	}
 	checkConsistency[planObj](t, s, db)
 }
+
+// TestSliceDelete checks that deleting an object removes ALL of its per-element
+// multi-value entries — global and scoped — leaving none behind, while a sibling
+// object keeps its own entries (SPEC §7.4, §7.10).
+func TestSliceDelete(t *testing.T) {
+	db := newTestDB()
+	s := sliceStore(t)
+	setObj(t, db, s, "k1", &planObj{
+		AccountID: "acctA",
+		Tags:      []string{"a", "b", "c"},
+		Events:    []time.Time{time.Unix(1, 0), time.Unix(2, 0)},
+	})
+	setObj(t, db, s, "k2", &planObj{AccountID: "acctA", Tags: []string{"b"}})
+
+	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
+		return Delete[planObj](ctx, s, rw, "k1")
+	})
+
+	// k1's three tag entries are gone; k2 still holds "b"; "a"/"c" have none.
+	if got, _ := collectListByField[planObj, string](t, db, s, "Tags", "a"); len(got) != 0 {
+		t.Errorf("Tags==a after delete = %v, want empty", got)
+	}
+	if got, _ := collectListByField[planObj, string](t, db, s, "Tags", "b"); !equalSlice(got, []string{"k2"}) {
+		t.Errorf("Tags==b after delete = %v, want [k2]", got)
+	}
+	if got, _ := collectListByField[planObj, string](t, db, s, "Tags", "c"); len(got) != 0 {
+		t.Errorf("Tags==c after delete = %v, want empty", got)
+	}
+	// k1's two scoped event entries are gone; acctA now has no events (k2 has none).
+	if got, _ := collectAscScoped[planObj, string, time.Time](t, db, s, "AccountID", "Events", "acctA", nil, nil); len(got) != 0 {
+		t.Errorf("acctA events after delete = %v, want empty", got)
+	}
+	// The structural check scans every index entry: a surviving k1 element entry
+	// would be flagged as an orphan (its primary is gone).
+	checkConsistency[planObj](t, s, db)
+}

@@ -125,6 +125,48 @@ func TestEncodeFieldValue(t *testing.T) {
 	}
 }
 
+// TestEncodeSliceFieldDedup pins the per-element encoding contract directly
+// (SPEC §7.10): duplicate and equal-encoding elements collapse to one entry and an
+// empty or nil slice yields none. This is asserted at the primitive because
+// duplicate elements otherwise produce identical index keys that collapse in the kv
+// store and a duplicate-insensitive consistency check, so a lost dedup would be
+// invisible to the scan-level tests — only the manifest would bloat.
+func TestEncodeSliceFieldDedup(t *testing.T) {
+	sf, ok := reflect.TypeFor[planObj]().FieldByName("Tags")
+	if !ok {
+		t.Fatal("planObj has no Tags field")
+	}
+	enc := func(tags []string) []string {
+		return encodeSliceField(reflect.ValueOf(planObj{Tags: tags}), sf.Index, kindString)
+	}
+	want := func(ss ...string) []string {
+		out := make([]string, len(ss))
+		for i, s := range ss {
+			out[i] = encodeString(s)
+		}
+		return out
+	}
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"distinct", []string{"a", "b", "c"}, want("a", "b", "c")},
+		{"adjacent dup", []string{"d", "d"}, want("d")},
+		{"non-adjacent dup", []string{"a", "b", "a"}, want("a", "b")},
+		{"all same", []string{"x", "x", "x"}, want("x")},
+		{"empty", []string{}, nil},
+		{"nil", nil, nil},
+	}
+	for _, c := range cases {
+		// Length catches a lost dedup (sameStringSet alone would not); the set check
+		// catches a wrong/missing value, without over-specifying element order.
+		if got := enc(c.in); len(got) != len(c.want) || !sameStringSet(got, c.want) {
+			t.Errorf("%s: encodeSliceField(%v) = %v, want %v", c.name, c.in, got, c.want)
+		}
+	}
+}
+
 // TestNewErrors asserts every configuration mistake makes New return an error
 // (SPEC §7.1).
 func TestNewErrors(t *testing.T) {
