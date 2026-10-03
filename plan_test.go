@@ -8,7 +8,8 @@ import (
 	"time"
 )
 
-// planObj exercises every indexable field kind (SPEC §5).
+// planObj exercises every indexable field kind (SPEC §5), plus slice and
+// unsupported fields for the slice/multi-value tests.
 type planObj struct {
 	AccountID string
 	CreatedAt time.Time
@@ -16,8 +17,14 @@ type planObj struct {
 	Count     uint32
 	Name      string
 
-	unexported int // not indexable (SPEC §7.1)
-	Blob       []byte
+	Tags   []string    // multi-value (slice) index field (SPEC §7.10)
+	Events []time.Time // multi-value slice of time
+	Scores []int64     // multi-value slice of int, for range tests
+
+	unexported int     // not indexable (SPEC §7.1)
+	Ratio      float64 // unsupported scalar type
+	Flags      []bool  // unsupported slice element type
+	Blob       []byte  // []byte: a per-byte slice index via WithSliceField; rejected by the scalar methods (SPEC §7.10)
 }
 
 // TestNewBuildsPlan asserts New resolves the registered indexes into the type
@@ -25,9 +32,9 @@ type planObj struct {
 func TestNewBuildsPlan(t *testing.T) {
 	s, err := New("ks",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithIndexField[planObj]("by_seq", "Seq"),
-		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_seq", "Seq"),
+		WithScopedField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -95,8 +102,8 @@ func TestKindOf(t *testing.T) {
 func TestEncodeFieldValue(t *testing.T) {
 	s, err := New("ks",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_seq", "Seq"),
-		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithField[planObj]("by_seq", "Seq"),
+		WithScopedField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -144,42 +151,66 @@ func TestNewErrors(t *testing.T) {
 			return New("ks", WithType[planObj]("obj"), WithType[acctObj]("obj"))
 		}},
 		{"index without WithType", func() (*Store, error) {
-			return New("ks", WithIndexField[planObj]("by_name", "Name"))
+			return New("ks", WithField[planObj]("by_name", "Name"))
 		}},
 		{"unknown field", func() (*Store, error) {
-			return New("ks", WithType[planObj]("obj"), WithIndexField[planObj]("ix", "Nope"))
+			return New("ks", WithType[planObj]("obj"), WithField[planObj]("ix", "Nope"))
 		}},
 		{"unexported field", func() (*Store, error) {
-			return New("ks", WithType[planObj]("obj"), WithIndexField[planObj]("ix", "unexported"))
+			return New("ks", WithType[planObj]("obj"), WithField[planObj]("ix", "unexported"))
 		}},
 		{"unsupported field type", func() (*Store, error) {
-			return New("ks", WithType[planObj]("obj"), WithIndexField[planObj]("ix", "Blob"))
+			return New("ks", WithType[planObj]("obj"), WithField[planObj]("ix", "Ratio"))
+		}},
+		{"unsupported slice element type", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithSliceField[planObj]("ix", "Flags"))
+		}},
+		{"slice field via scalar index method", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithField[planObj]("ix", "Tags"))
+		}},
+		{"scalar field via slice index method", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithSliceField[planObj]("ix", "Name"))
+		}},
+		{"scalar order field via scoped slice index method", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithScopedSliceField[planObj]("ix", "AccountID", "CreatedAt"))
+		}},
+		{"byte slice via scalar index method", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithField[planObj]("ix", "Blob"))
+		}},
+		{"slice scope field", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithScopedField[planObj]("ix", "Tags", "CreatedAt"))
+		}},
+		{"slice order field via scalar scoped index method", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithScopedField[planObj]("ix", "AccountID", "Events"))
+		}},
+		{"slice field in composite", func() (*Store, error) {
+			return New("ks", WithType[planObj]("obj"), WithIndex[planObj]("ix", nil, "Tags"))
 		}},
 		{"invalid index id", func() (*Store, error) {
-			return New("ks", WithType[planObj]("obj"), WithIndexField[planObj]("bad+id", "Name"))
+			return New("ks", WithType[planObj]("obj"), WithField[planObj]("bad+id", "Name"))
 		}},
 		{"duplicate index id", func() (*Store, error) {
 			return New("ks", WithType[planObj]("obj"),
-				WithIndexField[planObj]("ix", "Name"),
-				WithIndexField[planObj]("ix", "Seq"))
+				WithField[planObj]("ix", "Name"),
+				WithField[planObj]("ix", "Seq"))
 		}},
 		{"index id collides global/scoped", func() (*Store, error) {
 			return New("ks", WithType[planObj]("obj"),
-				WithIndexField[planObj]("ix", "Name"),
-				WithScopedIndexField[planObj]("ix", "AccountID", "CreatedAt"))
+				WithField[planObj]("ix", "Name"),
+				WithScopedField[planObj]("ix", "AccountID", "CreatedAt"))
 		}},
 		{"two global indexes on same field", func() (*Store, error) {
 			return New("ks", WithType[planObj]("obj"),
-				WithIndexField[planObj]("a", "Name"),
-				WithIndexField[planObj]("b", "Name"))
+				WithField[planObj]("a", "Name"),
+				WithField[planObj]("b", "Name"))
 		}},
 		{"two scoped indexes on same pair", func() (*Store, error) {
 			return New("ks", WithType[planObj]("obj"),
-				WithScopedIndexField[planObj]("a", "AccountID", "CreatedAt"),
-				WithScopedIndexField[planObj]("b", "AccountID", "CreatedAt"))
+				WithScopedField[planObj]("a", "AccountID", "CreatedAt"),
+				WithScopedField[planObj]("b", "AccountID", "CreatedAt"))
 		}},
 		{"scoped unknown order field", func() (*Store, error) {
-			return New("ks", WithType[planObj]("obj"), WithScopedIndexField[planObj]("ix", "AccountID", "Nope"))
+			return New("ks", WithType[planObj]("obj"), WithScopedField[planObj]("ix", "AccountID", "Nope"))
 		}},
 	}
 	for _, c := range cases {
@@ -211,8 +242,8 @@ func TestNewTrimsKeyspace(t *testing.T) {
 func TestGlobalAndScopedSameFieldCoexist(t *testing.T) {
 	s, err := New("ks",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_created", "CreatedAt"),
-		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithField[planObj]("by_created", "CreatedAt"),
+		WithScopedField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	if err != nil {
 		t.Fatalf("New: %v", err)

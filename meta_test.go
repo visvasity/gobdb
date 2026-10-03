@@ -51,15 +51,15 @@ func putDesc(t *testing.T, db kv.Database, s *Store, tid string, indexes ...Inde
 func TestBuildDescriptorCanonical(t *testing.T) {
 	s1, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_seq", "Seq"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithField[planObj]("by_seq", "Seq"),
+		WithField[planObj]("by_name", "Name"),
+		WithScopedField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	s2, _ := New("app",
 		WithType[planObj]("obj"),
-		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithIndexField[planObj]("by_seq", "Seq"),
+		WithScopedField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_seq", "Seq"),
 	)
 	d1 := s1.buildDescriptor(s1.planByTypeID("obj"))
 	d2 := s2.buildDescriptor(s2.planByTypeID("obj"))
@@ -114,14 +114,14 @@ func TestSyncThenCheckClean(t *testing.T) {
 // is reported IndexAdded (SPEC §7.7).
 func TestCheckDetectsAddedIndex(t *testing.T) {
 	db := newTestDB()
-	base, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
+	base, _ := New("app", WithType[planObj]("obj"), WithField[planObj]("by_name", "Name"))
 	if err := SyncIndexes(context.Background(), base, db, "obj"); err != nil {
 		t.Fatal(err)
 	}
 	extended, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithField[planObj]("by_name", "Name"),
+		WithScopedField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	changes := checkIndexes(t, db, extended)
 	if len(changes) != 1 || changes[0].Kind != IndexAdded || changes[0].Index != "by_acct_created" {
@@ -135,13 +135,13 @@ func TestCheckDetectsRemovedIndex(t *testing.T) {
 	db := newTestDB()
 	base, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithIndexField[planObj]("by_seq", "Seq"),
+		WithField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_seq", "Seq"),
 	)
 	if err := SyncIndexes(context.Background(), base, db, "obj"); err != nil {
 		t.Fatal(err)
 	}
-	reduced, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
+	reduced, _ := New("app", WithType[planObj]("obj"), WithField[planObj]("by_name", "Name"))
 	changes := checkIndexes(t, db, reduced)
 	if len(changes) != 1 || changes[0].Kind != IndexRemoved || changes[0].Index != "by_seq" {
 		t.Fatalf("changes = %+v, want one IndexRemoved for by_seq", changes)
@@ -152,7 +152,7 @@ func TestCheckDetectsRemovedIndex(t *testing.T) {
 // changed is reported IndexChanged (SPEC §7.7).
 func TestCheckDetectsRetypedField(t *testing.T) {
 	db := newTestDB()
-	s, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_seq", "Seq")) // Seq int64 -> "int"
+	s, _ := New("app", WithType[planObj]("obj"), WithField[planObj]("by_seq", "Seq")) // Seq int64 -> "int"
 	// Prior baseline recorded by_seq as a string index.
 	putDesc(t, db, s, "obj", IndexDesc{Index: "by_seq", OrderField: "Seq", OrderType: "string"})
 
@@ -166,7 +166,7 @@ func TestCheckDetectsRetypedField(t *testing.T) {
 // encoding class "int", so no change is reported (SPEC §7.7).
 func TestCheckWidthPromotionIsNoChange(t *testing.T) {
 	db := newTestDB()
-	s, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_seq", "Seq")) // int64 -> "int"
+	s, _ := New("app", WithType[planObj]("obj"), WithField[planObj]("by_seq", "Seq")) // int64 -> "int"
 	// Prior baseline recorded when Seq was int32 (still class "int").
 	putDesc(t, db, s, "obj", IndexDesc{Index: "by_seq", OrderField: "Seq", OrderType: "int"})
 
@@ -180,7 +180,7 @@ func TestCheckWidthPromotionIsNoChange(t *testing.T) {
 // on-disk identity from Go field names (SPEC §7.7, §9).
 func TestCheckFieldRenameIsNoChange(t *testing.T) {
 	db := newTestDB()
-	s, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_seq", "Seq"))
+	s, _ := New("app", WithType[planObj]("obj"), WithField[planObj]("by_seq", "Seq"))
 	// Prior baseline recorded the same index id sourced from a differently-named
 	// field of the same encoding class.
 	putDesc(t, db, s, "obj", IndexDesc{Index: "by_seq", OrderField: "OldSeqName", OrderType: "int"})
@@ -196,13 +196,13 @@ func TestCheckWholeTypeRemoved(t *testing.T) {
 	db := newTestDB()
 	both, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_name", "Name"),
 		WithType[acctObj]("acct"),
-		WithIndexField[acctObj]("by_rank", "Rank"),
+		WithField[acctObj]("by_rank", "Rank"),
 	)
 	syncTypes(t, db, both, "obj", "acct")
 	// A later build no longer registers acctObj at all.
-	onlyPlan, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
+	onlyPlan, _ := New("app", WithType[planObj]("obj"), WithField[planObj]("by_name", "Name"))
 	changes := checkIndexes(t, db, onlyPlan)
 	if len(changes) != 1 || changes[0].Kind != IndexRemoved || changes[0].Index != "by_rank" {
 		t.Fatalf("changes = %+v, want one IndexRemoved for by_rank", changes)
@@ -234,19 +234,19 @@ func TestSyncIndexesPerTypeScoping(t *testing.T) {
 	db := newTestDB()
 	base, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_name", "Name"),
 		WithType[acctObj]("acct"),
-		WithIndexField[acctObj]("by_rank", "Rank"),
+		WithField[acctObj]("by_rank", "Rank"),
 	)
 	syncTypes(t, db, base, "obj", "acct")
 	// A later build adds an index to BOTH types.
 	next, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithIndexField[planObj]("by_seq", "Seq"),
+		WithField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_seq", "Seq"),
 		WithType[acctObj]("acct"),
-		WithIndexField[acctObj]("by_rank", "Rank"),
-		WithIndexField[acctObj]("by_owner", "Owner"),
+		WithField[acctObj]("by_rank", "Rank"),
+		WithField[acctObj]("by_owner", "Owner"),
 	)
 	// Accept only planObj's ("obj") new baseline.
 	if err := SyncIndexes(context.Background(), next, db, "obj"); err != nil {
@@ -274,9 +274,9 @@ func TestSyncMultipleTypes(t *testing.T) {
 	db := newTestDB()
 	s, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_name", "Name"),
 		WithType[acctObj]("acct"),
-		WithIndexField[acctObj]("by_rank", "Rank"),
+		WithField[acctObj]("by_rank", "Rank"),
 	)
 	syncTypes(t, db, s, "obj", "acct")
 	stored, err := s.readDescriptors(context.Background(), db)

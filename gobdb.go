@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Visvasity LLC
 
 // This file defines the public configuration surface: the Store, its
-// construction via New and the WithType/WithIndexField/WithScopedIndexField
+// construction via New and the WithType/WithField/WithScopedField
 // options, the sentinel errors, and the persisted-metadata types used by the
 // maintenance plane. The reflection-driven index plan lives in plan.go and the
 // order-preserving encodings live in encode.go. The package overview is in
@@ -83,7 +83,7 @@ func New(keyspace string, opts ...Option) (*Store, error) {
 // key-safe (see validateID) and unique within the Store; it is chosen by the
 // caller and does not derive from T's package path or name, so refactoring those
 // never changes the stored layout. A type must be registered with WithType before
-// any WithIndexField/WithScopedIndexField for it, and every type stored via
+// any WithField/WithScopedField for it, and every type stored via
 // Set/Get/Delete MUST be registered here — an unregistered type fails those calls
 // with ErrUnregisteredType (SPEC §3.2). A registered type with no index fields is
 // still fully storable (primary + empty manifest, no indexes).
@@ -94,13 +94,36 @@ func WithType[T any](typeID string) Option {
 	}
 }
 
-// WithIndexField registers a global index (of type T) under the stable index id
+// WithField registers a global index (of type T) under the stable index id
 // indexID, sourced from the exported struct field named field: objects of T are
 // ordered by that field's value across the whole type. indexID MUST be key-safe
-// and unique within T; field MUST be an exported field whose type is string, an
-// int/uint kind, or time.Time (SPEC §5, §7.1). T must already be registered with
+// and unique within T; field MUST be an exported SCALAR field whose type is string,
+// an int/uint kind, or time.Time (SPEC §5, §7.1). T must already be registered with
 // WithType.
-func WithIndexField[T any](indexID, field string) Option {
+//
+// field MUST NOT be a slice: a slice field is rejected here and registered instead
+// with WithSliceField, which makes the multi-value intent explicit at the call
+// site (SPEC §7.10).
+func WithField[T any](indexID, field string) Option {
+	return withGlobal[T](indexID, field, false)
+}
+
+// WithSliceField registers a multi-value global index (of type T): field MUST
+// be an exported SLICE whose element type is indexable ([]string, []int64,
+// []time.Time, …), and the object is indexed under each deduplicated element (SPEC
+// §7.10). A scalar field is rejected here and registered instead with
+// WithField.
+//
+// Scans address the index by field name and take the ELEMENT type as F: a range
+// (AscendByField/DescendByField) may yield an object key more than once (once per
+// in-range element), while an equality lookup (ListByField) yields it at most once.
+func WithSliceField[T any](indexID, field string) Option {
+	return withGlobal[T](indexID, field, true)
+}
+
+// withGlobal is the shared body of WithField (slice==false) and
+// WithSliceField (slice==true).
+func withGlobal[T any](indexID, field string, slice bool) Option {
 	return func(s *Store) error {
 		tp, err := s.registeredPlan(reflect.TypeFor[T]())
 		if err != nil {
@@ -109,7 +132,7 @@ func WithIndexField[T any](indexID, field string) Option {
 		if err := validateID("index", indexID); err != nil {
 			return err
 		}
-		gi, err := tp.resolveGlobal(indexID, field)
+		gi, err := tp.resolveGlobal(indexID, field, slice)
 		if err != nil {
 			return err
 		}
@@ -117,16 +140,37 @@ func WithIndexField[T any](indexID, field string) Option {
 	}
 }
 
-// WithScopedIndexField registers an account-scoped index (of type T) under the
+// WithScopedField registers an account-scoped index (of type T) under the
 // stable index id indexID: within each value of scopeField, objects are ordered
 // by orderField. indexID MUST be key-safe and unique within T; both fields MUST
-// be exported fields whose types are indexable (SPEC §5, §7.1). T must already be
-// registered with WithType.
+// be exported SCALAR fields whose types are indexable (SPEC §5, §7.1). T must
+// already be registered with WithType.
+//
+// orderField MUST NOT be a slice: a multi-value order field is registered instead
+// with WithScopedSliceField (SPEC §7.10). scopeField MUST always be scalar — a
+// slice scope would place one object in several scopes — so there is no slice-scope
+// variant.
 //
 // A scoped index does not provide a global order, so a global index and a scoped
 // index over the same order field are distinct indexes with distinct ids (SPEC
 // §3.3).
-func WithScopedIndexField[T any](indexID, scopeField, orderField string) Option {
+func WithScopedField[T any](indexID, scopeField, orderField string) Option {
+	return withScoped[T](indexID, scopeField, orderField, false)
+}
+
+// WithScopedSliceField registers an account-scoped index whose orderField is a
+// multi-value (slice) field: within each scopeField value the object is indexed
+// under each deduplicated element of orderField, with the same range/duplicate scan
+// semantics as WithSliceField (SPEC §7.10). orderField MUST be an exported
+// slice of an indexable element type; a scalar order field is registered instead
+// with WithScopedField. scopeField MUST still be scalar.
+func WithScopedSliceField[T any](indexID, scopeField, orderField string) Option {
+	return withScoped[T](indexID, scopeField, orderField, true)
+}
+
+// withScoped is the shared body of WithScopedField (orderSlice==false) and
+// WithScopedSliceField (orderSlice==true).
+func withScoped[T any](indexID, scopeField, orderField string, orderSlice bool) Option {
 	return func(s *Store) error {
 		tp, err := s.registeredPlan(reflect.TypeFor[T]())
 		if err != nil {
@@ -135,7 +179,7 @@ func WithScopedIndexField[T any](indexID, scopeField, orderField string) Option 
 		if err := validateID("index", indexID); err != nil {
 			return err
 		}
-		si, err := tp.resolveScoped(indexID, scopeField, orderField)
+		si, err := tp.resolveScoped(indexID, scopeField, orderField, orderSlice)
 		if err != nil {
 			return err
 		}
@@ -155,7 +199,9 @@ func WithScopedIndexField[T any](indexID, scopeField, orderField string) Option 
 // but a changed one is a maintenance-window Reindex (SPEC §6, §7.9).
 //
 // The index is addressed by name with AscendByIndex/DescendByIndex, which pin a
-// leading-field prefix and enumerate the ordered tail (SPEC §7.9).
+// leading-field prefix and enumerate the ordered tail (SPEC §7.9). Composite index
+// fields MUST be scalar — a slice field is rejected (SPEC §7.10); use
+// WithSliceField for a multi-value index.
 func WithIndex[T any](name string, keep func(*T) bool, fields ...string) Option {
 	return func(s *Store) error {
 		tp, err := s.registeredPlan(reflect.TypeFor[T]())
@@ -202,12 +248,13 @@ type IndexDescriptor struct {
 // names are non-authoritative diagnostics: renaming a source field (same value,
 // same encoding class) is not a change.
 type IndexDesc struct {
-	Index      string // stable index id (identity)
-	Scoped     bool
-	ScopeField string // Go source field name, diagnostic ("" for a global index)
-	ScopeType  string // encoding class of the scope field: "string"|"int"|"uint"|"time"
-	OrderField string // Go source field name, diagnostic
-	OrderType  string // encoding class of the order field: "string"|"int"|"uint"|"time"
+	Index         string // stable index id (identity)
+	Scoped        bool
+	ScopeField    string // Go source field name, diagnostic ("" for a global index)
+	ScopeType     string // encoding class of the scope field: "string"|"int"|"uint"|"time"
+	OrderField    string // Go source field name, diagnostic
+	OrderType     string // encoding class of the order field (element class if OrderRepeated)
+	OrderRepeated bool   // true: the global/order field is a slice (multi-value, SPEC §7.10)
 
 	// Composite indexes (SPEC §7.9).
 	Composite  bool

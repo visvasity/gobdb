@@ -9,7 +9,7 @@
 // A Store is configuration only — a single keyspace plus an index registry — and
 // performs no I/O; storage flows in per call. Every stored type is registered
 // with [WithType] under a caller-assigned, stable type id, and each index with
-// [WithIndexField] (global) or [WithScopedIndexField] (account-scoped) under a
+// [WithField] (global) or [WithScopedField] (account-scoped) under a
 // stable index id, or [WithIndex] (a name-addressed composite index over a tuple
 // of fields, optionally partial via a keep predicate). On-disk identity is
 // decoupled from Go identifiers: the package

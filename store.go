@@ -35,16 +35,29 @@ func (s *Store) computeEntries(tp *typePlan, v reflect.Value) []manifestEntry {
 	}
 	entries := make([]manifestEntry, 0, len(tp.globals)+len(tp.scopeds))
 	for _, gi := range tp.globals {
+		if gi.repeated {
+			for _, e := range encodeSliceField(v, gi.index, gi.kind) {
+				entries = append(entries, manifestEntry{Index: gi.id, Enc: e})
+			}
+			continue
+		}
 		entries = append(entries, manifestEntry{
 			Index: gi.id,
 			Enc:   encodeFieldValue(v, gi.index, gi.kind),
 		})
 	}
 	for _, si := range tp.scopeds {
+		scopeEnc := encodeFieldValue(v, si.scopeIndex, si.scopeKind)
+		if si.orderRepeated {
+			for _, e := range encodeSliceField(v, si.orderIndex, si.orderKind) {
+				entries = append(entries, manifestEntry{Scoped: true, Index: si.id, Enc: scopeEnc, Enc2: e})
+			}
+			continue
+		}
 		entries = append(entries, manifestEntry{
 			Scoped: true,
 			Index:  si.id,
-			Enc:    encodeFieldValue(v, si.scopeIndex, si.scopeKind),
+			Enc:    scopeEnc,
 			Enc2:   encodeFieldValue(v, si.orderIndex, si.orderKind),
 		})
 	}
@@ -58,7 +71,18 @@ func (s *Store) computeEntries(tp *typePlan, v reflect.Value) []manifestEntry {
 		}
 		entries = append(entries, manifestEntry{Composite: true, Index: ci.name, Encs: encs})
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Index < entries[j].Index })
+	// Canonical order: by index id, then by encoded value(s) so that the several
+	// entries a slice index emits for one object have a deterministic order.
+	sort.Slice(entries, func(i, j int) bool {
+		a, b := entries[i], entries[j]
+		if a.Index != b.Index {
+			return a.Index < b.Index
+		}
+		if a.Enc != b.Enc {
+			return a.Enc < b.Enc
+		}
+		return a.Enc2 < b.Enc2
+	})
 	return entries
 }
 

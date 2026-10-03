@@ -45,7 +45,8 @@ func sameEncoding(a, b IndexDesc) bool {
 		// (SPEC §7.9) — bump a field or use a manual Reindex.
 		return a.Filtered == b.Filtered && slices.Equal(a.FieldTypes, b.FieldTypes)
 	}
-	return a.Scoped == b.Scoped && a.ScopeType == b.ScopeType && a.OrderType == b.OrderType
+	return a.Scoped == b.Scoped && a.ScopeType == b.ScopeType &&
+		a.OrderType == b.OrderType && a.OrderRepeated == b.OrderRepeated
 }
 
 // descTypes renders an index's encoding class(es) for a human-readable detail.
@@ -58,10 +59,18 @@ func descTypes(d IndexDesc) string {
 		}
 		return s
 	case d.Scoped:
-		return d.ScopeType + "/" + d.OrderType
+		return d.ScopeType + "/" + orderTypeStr(d)
 	default:
-		return d.OrderType
+		return orderTypeStr(d)
 	}
+}
+
+// orderTypeStr renders the order/global field's encoding class, marking a slice.
+func orderTypeStr(d IndexDesc) string {
+	if d.OrderRepeated {
+		return "[]" + d.OrderType
+	}
+	return d.OrderType
 }
 
 // buildDescriptor builds the canonical IndexDescriptor for a registered type from
@@ -72,19 +81,21 @@ func (s *Store) buildDescriptor(tp *typePlan) *IndexDescriptor {
 	descs := make([]IndexDesc, 0, len(tp.globals)+len(tp.scopeds))
 	for _, gi := range tp.globals {
 		descs = append(descs, IndexDesc{
-			Index:      gi.id,
-			OrderField: gi.field,
-			OrderType:  encodingClass(gi.kind),
+			Index:         gi.id,
+			OrderField:    gi.field,
+			OrderType:     encodingClass(gi.kind),
+			OrderRepeated: gi.repeated,
 		})
 	}
 	for _, si := range tp.scopeds {
 		descs = append(descs, IndexDesc{
-			Index:      si.id,
-			Scoped:     true,
-			ScopeField: si.scopeField,
-			ScopeType:  encodingClass(si.scopeKind),
-			OrderField: si.orderField,
-			OrderType:  encodingClass(si.orderKind),
+			Index:         si.id,
+			Scoped:        true,
+			ScopeField:    si.scopeField,
+			ScopeType:     encodingClass(si.scopeKind),
+			OrderField:    si.orderField,
+			OrderType:     encodingClass(si.orderKind),
+			OrderRepeated: si.orderRepeated,
 		})
 	}
 	for _, ci := range tp.composites {

@@ -2,7 +2,7 @@
 
 **Status:** Normative specification (v1 draft)
 **Module:** `github.com/visvasity/gobdb`
-**Last updated:** 2026-09-27
+**Last updated:** 2026-10-02
 
 `gobdb` stores gob-encoded objects under string keys in a
 `github.com/visvasity/kv` database and maintains **secondary indexes** for
@@ -73,14 +73,16 @@ document are to be interpreted as described in RFC 2119.
   be registered with `WithType` (§3.2), and the id **MUST** be non-empty and
   key-safe (§9).
 - **Index id** — a **caller-assigned, stable** string (`<ix>`) that identifies one
-  index within its type (§9). It is chosen with `WithIndexField`/
-  `WithScopedIndexField`, is independent of the Go field name, and **MUST** be
-  key-safe and unique within the type.
-- **Indexed field** — an exported struct field named (by its Go name) in
-  `WithIndexField` or `WithScopedIndexField` as the *source* of an index's value.
-  The Go field name resolves by reflection to extract the value, and is also how a
-  scan **addresses** the index (§7.5, §7.6); it does not appear in keys, so
-  renaming the field does not change the layout (§7.7, §9).
+  index within its type (§9). It is chosen with `WithField`/`WithSliceField`/
+  `WithScopedField`/`WithScopedSliceField`, is independent of the Go field name, and
+  **MUST** be key-safe and unique within the type.
+- **Indexed field** — an exported struct field named (by its Go name) in a
+  `With…Field` option as the *source* of an index's value. The Go field name
+  resolves by reflection to extract the value, and is also how a scan **addresses**
+  the index (§7.5, §7.6); it does not appear in keys, so renaming the field does not
+  change the layout (§7.7, §9). A **scalar** field (§5) contributes exactly one
+  index entry; a **slice** field registered with a slice option is a *multi-value*
+  field, contributing one entry per distinct element (§7.10).
 - **Global index** — ordered by one field across all objects of a type.
 - **Scoped index** — ordered by one field *within* each value of a leading scope
   field (per-tenant listings).
@@ -99,8 +101,10 @@ document are to be interpreted as described in RFC 2119.
 ### 3.1 Cardinality
 
 1. Each key maps to **exactly one** stored object (per type, §3.2).
-2. Each indexed field contributes **exactly one** index entry (v1 field types are
-   scalars, §5).
+2. A **scalar** indexed field contributes **exactly one** index entry. A
+   **multi-value (slice)** field contributes **one entry per distinct element** of
+   the slice (an empty slice contributes none), so one object MAY occupy several
+   entries of the same index (§5, §7.10).
 3. A non-unique index entry for `(type, field, value)` **MAY** be shared by many
    keys.
 
@@ -196,6 +200,13 @@ Notes:
        Enc2   string // "" (global) or <enc(ov)> (scoped)
    }
    ```
+
+   A **multi-value (slice) field** (§7.10) occupies **one index key and one manifest
+   entry per distinct element**: a `[]string` global index with elements `{a, b}`
+   writes two entries, both under the same `<ix>`, differing only in `<enc>`. The
+   key layout is unchanged — each element is an ordinary `<enc>` — so nothing in the
+   per-entry format or in reconstruction (above) is special-cased for slices; the
+   manifest simply lists more entries for that index.
 4. The keyspace **MUST** be exclusive to one Store; no other component may write
    under it.
 
@@ -219,6 +230,24 @@ are generic over the order-field type `F` (and, for scoped scans, the scope type
 `S`); `F`/`S` **MUST** match the registered field types, else the operation
 reports `ErrUnknownIndex` (§7.5, §7.6). Encodings are order-preserving and
 internal (§9); the caller passes typed values, never bytes.
+
+**Slice (multi-value) fields.** A global index field or a scoped index's *order*
+field **MAY** instead be a **slice** `[]E` where `E` is one of the scalar types
+above — a **multi-value index** (§7.10). The object is indexed under each distinct
+element, so for such an index the scan element type `F` is the **element** type
+`E`, not the slice type (e.g. `string` for a `[]string` field, `int64` for
+`[]int64`, `time.Time` for `[]time.Time`). A slice field **MUST** be registered
+with a slice option (`WithSliceField`/`WithScopedSliceField`) and a scalar field
+with a scalar option; a mismatch fails `New` (§7.1). A **scope** field is always
+scalar, and a **composite** index (§7.9) field is always scalar — neither accepts a
+slice.
+
+`[]byte` (equivalently `[]uint8`) is, to Go reflection, indistinguishable from any
+other `[]uint8`, so it has **no special single-value meaning**: registered with a
+slice option it is an ordinary per-byte multi-value index (element type `byte`);
+registered with a *scalar* option it is **rejected** — declare the field `string`
+to index the bytes as one value (a string carries any bytes), or use a slice option
+for the per-byte index.
 
 ---
 
@@ -278,12 +307,26 @@ limit (§7.8).
 - `WithType[T](typeID)` registers `T` under the **stable type id** `typeID`, the
   on-disk namespace for all of `T`'s records (§9). A type must be registered here
   before any index is registered for it.
-- `WithIndexField[T](indexID, field)` registers a **global** index under the
-  **stable index id** `indexID`, sourced from the exported struct field named
+- `WithField[T](indexID, field)` registers a **global** index under the **stable
+  index id** `indexID`, sourced from the exported **scalar** struct field named
   `field`.
-- `WithScopedIndexField[T](indexID, scopeField, orderField)` registers an
-  **account-scoped** index under `indexID`: within each `scopeField` value,
-  ordered by `orderField`.
+- `WithSliceField[T](indexID, field)` registers a **global multi-value** index: the
+  same as `WithField`, but `field` is a **slice** of a scalar type and the object is
+  indexed under each distinct element (§7.10).
+- `WithScopedField[T](indexID, scopeField, orderField)` registers an
+  **account-scoped** index under `indexID`: within each `scopeField` value, ordered
+  by the **scalar** `orderField`.
+- `WithScopedSliceField[T](indexID, scopeField, orderField)` registers a
+  **scoped multi-value** index: as `WithScopedField`, but `orderField` is a slice
+  and the object is indexed within its scope under each distinct element (§7.10).
+  `scopeField` is still scalar.
+- `WithIndex[T](name, keep, fields...)` registers a **composite** (and optionally
+  partial) index over a tuple of **scalar** fields, addressed by `name` (§7.9).
+
+The slice-ness of an index is fixed by the **option**, not inferred from the field
+type: a slice field registered with a scalar option, or a scalar field registered
+with a slice option, fails `New` with an error steering to the right option (§7.10).
+This keeps the multi-value intent explicit at the registration site.
 
 The stable ids are chosen by the caller and are independent of Go identifiers, so
 the persisted layout survives renaming a type or field or moving a package. The Go
@@ -300,9 +343,10 @@ the stable id, is unchanged.
 error** on any configuration error: an empty keyspace, a type/index id that is not
 key-safe (§9) or is a duplicate, a type that is not a struct, an index registered
 for a type not first registered with `WithType`, an unknown or unexported field
-name, a field whose type is not in §5, a duplicate index registration (by id, by
-global source field, or by scoped `(scopeField, orderField)` pair). On error `New`
-returns a nil `*Store`. Because misconfiguration is a programmer error surfaced at
+name, a field whose type is not in §5, a slice/scalar mismatch between the field and
+the chosen option (§7.10), a slice scope or composite field (§7.10), or a duplicate
+index registration (by id, by global source field, or by scoped
+`(scopeField, orderField)` pair). On error `New` returns a nil `*Store`. Because misconfiguration is a programmer error surfaced at
 startup, callers **SHOULD** treat a `New` error as fatal.
 
 ### 7.2 Set — create or overwrite (the core operation)
@@ -376,6 +420,14 @@ because `New` allows **at most one global index per source field** (§7.1). Rule
 kv/gob error stops iteration and is reported through `errp` (matching
 `kvutil.AscendGob`).
 
+For a **multi-value (slice)** index (§7.10), `F` is the field's **element** type
+(e.g. `string` for a `[]string` field). An equality scan (`ListByField`) yields a
+given object key **at most once** (its elements are de-duplicated). A range scan
+(`AscendByField`/`DescendByField`) yields an object key **once per distinct element
+that falls in `[beg, end)`**, so the **same key MAY appear several times** in one
+range (ordered by the matching element value) — callers that need unique keys
+de-duplicate on their side.
+
 ### 7.6 Scoped scans — return keys
 
 The scoped counterparts iterate **within a single scope value**, passed by value
@@ -391,6 +443,11 @@ itself.
 - `DescendByScopedField[T, S, F](...)`
 - `ListByScopedField[T, S, F](ctx, s, r, scopeField, orderField, scope, value, errp)`
   — keys within `scope` whose `orderField` equals `value`.
+
+When the index was registered with `WithScopedSliceField`, `orderField` is a
+multi-value field: `F` is its **element** type and, exactly as in §7.5, a range scan
+MAY yield an in-scope key once per in-range element while an equality scan yields it
+at most once (§7.10).
 
 ### 7.7 CheckIndexes / SyncIndexes — evolution detection
 
@@ -440,6 +497,10 @@ unsigned field to `uint64` before encoding, so the on-disk bytes are
   (the extracted value changes from the raw integer to `UnixNano`), or anything ↔
   `string` — changes the bytes and is reported as `IndexChanged`, requiring a
   `Reindex`.
+- Changing a global/order field between **scalar and slice** (multi-value, §7.10)
+  changes the *number and meaning* of entries, so the descriptor records it
+  (`IndexDesc.OrderRepeated`) and `CheckIndexes` reports such a flip as
+  `IndexChanged`, requiring a `Reindex`.
 
 v1 only *reports* changes; acting on them (backfill/gating) is future work (§12).
 
@@ -530,6 +591,69 @@ classes and whether it is `Filtered`, so it detects arity/type/filtered changes,
 but **not a predicate-logic change** (the logic is opaque); change the field set or
 reindex manually when the predicate's meaning changes.
 
+### 7.10 Multi-value (slice) indexes
+
+A **global** index field or a **scoped** index's *order* field **MAY** be a slice
+`[]E` of a scalar indexable type `E` (§5), registered with `WithSliceField` or
+`WithScopedSliceField` respectively. The object is then indexed under **each
+distinct element** of the slice — a *multi-value index* — so a `[]string` "tags"
+field lists the object under every one of its tags, and a `[]time.Time` "events"
+field lists it at every event time within its scope.
+
+**Registration and the slice/scalar split.** The multi-value intent is carried by
+the **option**, not inferred from the field type (which, for `[]byte`, would be
+ambiguous anyway — see §5):
+
+- `WithSliceField`/`WithScopedSliceField` **REQUIRE** a slice field; a scalar field
+  fails `New` with an error pointing at `WithField`/`WithScopedField`.
+- `WithField`/`WithScopedField` **REQUIRE** a scalar field; a slice field fails
+  `New` with an error pointing at the slice option.
+- A **scope** field **MUST** always be scalar: a slice scope would place one object
+  in several scopes, so there is no slice-scope variant.
+- A **composite** index (§7.9) field **MUST** be scalar; a slice field (including
+  `[]byte`) is rejected — use `WithSliceField` for a multi-value index.
+
+Consequently an index has **at most one** multi-value field (a global index has a
+single field; a scoped index's scope is scalar, so only its order field may be a
+slice; a composite index admits none), so entries expand **per element**, never as a
+cartesian product.
+
+**Element semantics.**
+
+- **De-duplication.** Elements that encode equally (including literal duplicates)
+  collapse to **one** entry; the object is listed once per *distinct* element value.
+- **Empty slice.** A `nil` or empty slice yields **no** entries — the object is
+  **absent** from the index (it is not indexed under any sentinel value).
+- **Ordering.** Entries sort by element value like any other index; a scoped
+  multi-value index first groups by the (scalar) scope value, then orders by element
+  within the scope.
+
+**Maintenance.** A multi-value field emits one manifest entry per distinct element
+(§4 note 3). Because stale-link removal is a diff of the object's old manifest
+against its new entries (§7.2), adding, removing, or changing elements on overwrite
+is reconciled by the **same mechanism** as a scalar field — the elements that
+disappeared are deleted, the new ones written — with no decode of the old object.
+`Delete` and `Reindex` work identically.
+
+**Scans.** A multi-value index is addressed by its source field name exactly like a
+scalar one, and the scan element type `F` is the **element** type `E` (§7.5, §7.6).
+An **equality** scan (`ListByField`/`ListByScopedField`) yields each object key **at
+most once**. A **range** scan (`Ascend`/`DescendByField`, `Ascend`/
+`DescendByScopedField`) yields an object key **once per distinct element in
+`[beg, end)`**, so the **same key MAY be yielded several times** in one range,
+ordered by the matching element value. This is the one place a scan repeats a key;
+callers needing unique keys de-duplicate on their side. The keys-only fast path (§4
+note 1) behaves identically — each repeat is a distinct index key.
+
+**`[]byte`.** Registered with a slice option, `[]byte` (= `[]uint8`) is an ordinary
+per-byte multi-value index whose element type is `byte`; registered with a scalar
+option it is rejected (§5). To index a byte string as **one** value, declare the
+field `string`.
+
+**Evolution.** Flipping a field between scalar and slice changes the number and
+meaning of its entries; the descriptor records it as `IndexDesc.OrderRepeated` and
+`CheckIndexes` reports the flip as `IndexChanged`, requiring a `Reindex` (§7.7).
+
 ---
 
 ## 8. Go API
@@ -554,7 +678,8 @@ type Option func(*Store) error
 // New builds a Store under the single keyspace. It returns a non-nil error (and a
 // nil *Store) on an empty keyspace or a bad registration (non-struct type, invalid
 // or duplicate type/index id, index before WithType, unknown/unexported field,
-// unsupported field type, duplicate).
+// unsupported field type, a slice/scalar mismatch with the chosen option, a slice
+// scope or composite field, duplicate).
 func New(keyspace string, opts ...Option) (*Store, error)
 
 // WithType registers T under the stable, key-safe type id typeID (the on-disk
@@ -562,15 +687,27 @@ func New(keyspace string, opts ...Option) (*Store, error)
 // indexing T.
 func WithType[T any](typeID string) Option
 
-// WithIndexField registers a global index under the stable index id indexID,
-// sourced from the exported field named field (of type T). The field type MUST be
-// string, an int/uint kind, or time.Time.
-func WithIndexField[T any](indexID, field string) Option
+// WithField registers a global index under the stable index id indexID, sourced
+// from the exported SCALAR field named field (of type T). The field type MUST be
+// string, an int/uint kind, or time.Time. A slice field is rejected (use
+// WithSliceField).
+func WithField[T any](indexID, field string) Option
 
-// WithScopedIndexField registers an account-scoped index under indexID: within
-// each scopeField value of T, objects are ordered by orderField. Both field types
-// MUST be as above.
-func WithScopedIndexField[T any](indexID, scopeField, orderField string) Option
+// WithSliceField registers a global multi-value index: field MUST be an exported
+// SLICE of a scalar indexable type, and the object is indexed under each distinct
+// element. Scans take the ELEMENT type as F; a range scan may yield a key more than
+// once (§7.10).
+func WithSliceField[T any](indexID, field string) Option
+
+// WithScopedField registers an account-scoped index under indexID: within each
+// scopeField value of T, objects are ordered by the SCALAR orderField. Both field
+// types MUST be as above; a slice orderField is rejected (use WithScopedSliceField).
+func WithScopedField[T any](indexID, scopeField, orderField string) Option
+
+// WithScopedSliceField registers a scoped multi-value index: orderField MUST be a
+// slice of a scalar indexable type, indexed within each scope under each distinct
+// element (§7.10). scopeField MUST be scalar.
+func WithScopedSliceField[T any](indexID, scopeField, orderField string) Option
 
 // WithIndex registers a composite index named name, ordered by the tuple of the
 // listed fields (0..N), partial when keep is non-nil (keep MUST be a pure function
@@ -634,12 +771,13 @@ type IndexDescriptor struct {
 // The *Field names are non-authoritative diagnostics — a source-field rename is
 // not a change; only an encoding-class change is.
 type IndexDesc struct {
-	Index      string // stable index id (identity)
-	Scoped     bool
-	ScopeField string // Go source field name, diagnostic ("" for a global index)
-	ScopeType  string // encoding class of the scope field: "string"|"int"|"uint"|"time"
-	OrderField string // Go source field name, diagnostic
-	OrderType  string // encoding class of the order field: "string"|"int"|"uint"|"time"
+	Index         string // stable index id (identity)
+	Scoped        bool
+	ScopeField    string // Go source field name, diagnostic ("" for a global index)
+	ScopeType     string // encoding class of the scope field: "string"|"int"|"uint"|"time"
+	OrderField    string // Go source field name, diagnostic
+	OrderType     string // encoding class of the order field (element class if OrderRepeated)
+	OrderRepeated bool   // the global/order field is a slice (multi-value, §7.10)
 
 	// Composite indexes (§7.9).
 	Composite  bool

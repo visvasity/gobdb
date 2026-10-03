@@ -18,9 +18,9 @@ func indexedStore(t *testing.T) *Store {
 	t.Helper()
 	s, err := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithIndexField[planObj]("by_seq", "Seq"),
-		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_seq", "Seq"),
+		WithScopedField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -249,7 +249,7 @@ type plain struct {
 func TestRegisteredUnindexedTypeStores(t *testing.T) {
 	db := newTestDB()
 	s, err := New("app",
-		WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"),
+		WithType[planObj]("obj"), WithField[planObj]("by_name", "Name"),
 		WithType[plain]("plain"), // registered, no indexes
 	)
 	if err != nil {

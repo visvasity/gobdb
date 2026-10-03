@@ -27,26 +27,28 @@ var timeType = reflect.TypeFor[time.Time]()
 // globalIndex is a resolved global index: one field of T, ordered across all
 // objects of the type, identified on disk by its stable id (SPEC §3.3, §7.5).
 type globalIndex struct {
-	id    string       // stable index id (the on-disk identity)
-	field string       // Go source field name (diagnostic / reflection wiring)
-	index []int        // reflect field-index path (StructField.Index)
-	kind  fieldKind    // how to encode the field value
-	ftype reflect.Type // the field's Go type, for scan F-parameter validation
+	id       string       // stable index id (the on-disk identity)
+	field    string       // Go source field name (diagnostic / reflection wiring)
+	index    []int        // reflect field-index path (StructField.Index)
+	kind     fieldKind    // how to encode the (element) value
+	ftype    reflect.Type // the (element) Go type, for scan F-parameter validation
+	repeated bool         // true: field is a slice; one entry per deduped element (SPEC §7.10)
 }
 
 // scopedIndex is a resolved account-scoped index: within each scopeField value,
 // objects are ordered by orderField, identified on disk by its stable id (SPEC
 // §3.3, §7.6).
 type scopedIndex struct {
-	id         string // stable index id (the on-disk identity)
-	scopeField string
-	scopeIndex []int
-	scopeKind  fieldKind
-	scopeType  reflect.Type
-	orderField string
-	orderIndex []int
-	orderKind  fieldKind
-	orderType  reflect.Type
+	id            string // stable index id (the on-disk identity)
+	scopeField    string // MUST be scalar (SPEC §7.10)
+	scopeIndex    []int
+	scopeKind     fieldKind
+	scopeType     reflect.Type
+	orderField    string
+	orderIndex    []int
+	orderKind     fieldKind    // (element) kind of the order field
+	orderType     reflect.Type // (element) type of the order field
+	orderRepeated bool         // true: order field is a slice (SPEC §7.10)
 }
 
 // compositeIndex is a resolved composite index (SPEC §7.9): ordered by the tuple
@@ -194,14 +196,23 @@ func (tp *typePlan) addComposite(ci *compositeIndex) error {
 }
 
 // resolveComposite validates and resolves a composite index (stable name, keep
-// predicate, and 0..N source fields, each indexable per SPEC §5). keep may be nil
-// for a full (non-partial) composite index.
+// predicate, and 0..N source fields, each a scalar indexable type per SPEC §5).
+// keep may be nil for a full (non-partial) composite index. A composite index may
+// NOT use a slice field, []byte included (SPEC §7.10); use WithSliceField for
+// a multi-value index.
 func (tp *typePlan) resolveComposite(name string, keep func(reflect.Value) bool, fields []string) (*compositeIndex, error) {
 	ci := &compositeIndex{name: name, keep: keep}
 	for _, f := range fields {
-		sf, kind, err := resolveField(tp.rtype, f)
+		sf, err := lookupField(tp.rtype, f)
 		if err != nil {
 			return nil, err
+		}
+		if sf.Type.Kind() == reflect.Slice {
+			return nil, fmt.Errorf("composite index %q cannot use slice field %q (use WithSliceField for a multi-value index)", name, f)
+		}
+		kind, ok := kindOf(sf.Type)
+		if !ok {
+			return nil, fmt.Errorf("field %q in %s has unsupported type %s", f, typeString(tp.rtype), sf.Type)
 		}
 		ci.fields = append(ci.fields, f)
 		ci.indices = append(ci.indices, sf.Index)
@@ -212,54 +223,136 @@ func (tp *typePlan) resolveComposite(name string, keep func(reflect.Value) bool,
 }
 
 // resolveGlobal validates and resolves a global index (stable id, source field).
-func (tp *typePlan) resolveGlobal(id, field string) (*globalIndex, error) {
-	sf, kind, err := resolveField(tp.rtype, field)
+// slice selects the multi-value variant: slice==true requires field to be a slice
+// (WithSliceField, SPEC §7.10), slice==false requires it to be scalar
+// (WithField).
+func (tp *typePlan) resolveGlobal(id, field string, slice bool) (*globalIndex, error) {
+	sf, kind, repeated, err := resolveField(tp.rtype, field, slice)
 	if err != nil {
 		return nil, err
 	}
-	return &globalIndex{id: id, field: field, index: sf.Index, kind: kind, ftype: sf.Type}, nil
+	return &globalIndex{id: id, field: field, index: sf.Index, kind: kind, ftype: effectiveType(sf, repeated), repeated: repeated}, nil
 }
 
 // resolveScoped validates and resolves a scoped index (stable id, scope field,
-// order field).
-func (tp *typePlan) resolveScoped(id, scopeField, orderField string) (*scopedIndex, error) {
-	sf, sk, err := resolveField(tp.rtype, scopeField)
+// order field). The scope field MUST always be scalar (a slice scope would place
+// one object in several scopes). orderSlice selects the multi-value variant for the
+// order field: orderSlice==true requires it to be a slice (WithScopedSliceField),
+// orderSlice==false requires it to be scalar (WithScopedField) (SPEC §7.10).
+func (tp *typePlan) resolveScoped(id, scopeField, orderField string, orderSlice bool) (*scopedIndex, error) {
+	ssf, err := lookupField(tp.rtype, scopeField)
 	if err != nil {
 		return nil, err
 	}
-	of, ok, err := resolveField(tp.rtype, orderField)
+	if ssf.Type.Kind() == reflect.Slice {
+		return nil, fmt.Errorf("scope field %q of type %q cannot be a slice", scopeField, tp.tid)
+	}
+	sk, skOK := kindOf(ssf.Type)
+	if !skOK {
+		return nil, fmt.Errorf("field %q in %s has unsupported type %s", scopeField, typeString(tp.rtype), ssf.Type)
+	}
+	of, ok, orep, err := resolveField(tp.rtype, orderField, orderSlice)
 	if err != nil {
 		return nil, err
 	}
 	return &scopedIndex{
-		id:         id,
-		scopeField: scopeField,
-		scopeIndex: sf.Index,
-		scopeKind:  sk,
-		scopeType:  sf.Type,
-		orderField: orderField,
-		orderIndex: of.Index,
-		orderKind:  ok,
-		orderType:  of.Type,
+		id:            id,
+		scopeField:    scopeField,
+		scopeIndex:    ssf.Index,
+		scopeKind:     sk,
+		scopeType:     ssf.Type,
+		orderField:    orderField,
+		orderIndex:    of.Index,
+		orderKind:     ok,
+		orderType:     effectiveType(of, orep),
+		orderRepeated: orep,
 	}, nil
 }
 
-// resolveField looks up an exported field of a struct type and classifies its
-// type as one of the indexable kinds (SPEC §5). It fails if the field is unknown,
-// unexported, or of an unsupported type.
-func resolveField(t reflect.Type, name string) (reflect.StructField, fieldKind, error) {
+// lookupField finds an exported field of a struct type by name, without
+// classifying its type. It fails if the field is unknown or unexported.
+func lookupField(t reflect.Type, name string) (reflect.StructField, error) {
 	sf, ok := t.FieldByName(name)
 	if !ok {
-		return reflect.StructField{}, 0, fmt.Errorf("unknown field %q in %s", name, typeString(t))
+		return sf, fmt.Errorf("unknown field %q in %s", name, typeString(t))
 	}
 	if !sf.IsExported() {
-		return reflect.StructField{}, 0, fmt.Errorf("field %q in %s is not exported", name, typeString(t))
+		return sf, fmt.Errorf("field %q in %s is not exported", name, typeString(t))
 	}
-	kind, ok := kindOf(sf.Type)
+	return sf, nil
+}
+
+// resolveField looks up an exported field and classifies it for an index whose
+// multi-value-ness is fixed by the registration method: wantSlice is true for the
+// slice methods (WithSliceField/WithScopedSliceField) and false for the
+// scalar methods. A scalar field is valid only when wantSlice is false (kind set,
+// repeated false); a slice field is valid only when wantSlice is true (kind set to
+// the element kind, repeated true). A mismatch is a clear error steering to the
+// right method.
+//
+// A []byte/[]uint8 field is treated like any other slice when wantSlice is true (a
+// per-byte multi-value index, element kind uint). Under a scalar method it is
+// rejected: Go cannot tell []byte from a per-byte slice, and a per-byte scalar is
+// not a value — declare the field string to index the bytes as one value, or use a
+// slice method for the per-byte index (SPEC §5, §7.10).
+func resolveField(t reflect.Type, name string, wantSlice bool) (sf reflect.StructField, kind fieldKind, repeated bool, err error) {
+	sf, err = lookupField(t, name)
+	if err != nil {
+		return sf, 0, false, err
+	}
+	if sf.Type.Kind() == reflect.Slice {
+		if !wantSlice {
+			if sf.Type.Elem().Kind() == reflect.Uint8 {
+				return sf, 0, false, fmt.Errorf("field %q in %s is []byte/[]uint8, which is not a scalar value (declare it string to index the bytes as one value, or use WithSliceField/WithScopedSliceField for a per-byte multi-value index)", name, typeString(t))
+			}
+			return sf, 0, false, fmt.Errorf("field %q in %s is a slice; use WithSliceField/WithScopedSliceField for a multi-value index", name, typeString(t))
+		}
+		ek, ok := kindOf(sf.Type.Elem())
+		if !ok {
+			return sf, 0, false, fmt.Errorf("field %q in %s has unsupported slice element type %s", name, typeString(t), sf.Type.Elem())
+		}
+		return sf, ek, true, nil
+	}
+	if wantSlice {
+		return sf, 0, false, fmt.Errorf("field %q in %s is not a slice; use WithField/WithScopedField for a scalar index", name, typeString(t))
+	}
+	k, ok := kindOf(sf.Type)
 	if !ok {
-		return reflect.StructField{}, 0, fmt.Errorf("field %q in %s has unsupported type %s", name, typeString(t), sf.Type)
+		return sf, 0, false, fmt.Errorf("field %q in %s has unsupported type %s", name, typeString(t), sf.Type)
 	}
-	return sf, kind, nil
+	return sf, k, false, nil
+}
+
+// effectiveType is the scan/validation type for a field: its element type if it
+// is a slice, else the field type itself.
+func effectiveType(sf reflect.StructField, repeated bool) reflect.Type {
+	if repeated {
+		return sf.Type.Elem()
+	}
+	return sf.Type
+}
+
+// encodeSliceField encodes each element of the slice field at index, returning the
+// order-preserving encodings deduplicated (set semantics, so repeated elements and
+// elements that encode equally collapse to one entry). An empty/nil slice yields
+// no encodings (the object is absent from the index).
+func encodeSliceField(v reflect.Value, index []int, elemKind fieldKind) []string {
+	fv := v.FieldByIndex(index)
+	n := fv.Len()
+	if n == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, n)
+	out := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		e := encodeReflect(elemKind, fv.Index(i))
+		if _, dup := seen[e]; dup {
+			continue
+		}
+		seen[e] = struct{}{}
+		out = append(out, e)
+	}
+	return out
 }
 
 // kindOf classifies a field type as one of the indexable kinds, reporting false

@@ -22,8 +22,8 @@ func keyStore(t *testing.T) *Store {
 	t.Helper()
 	s, err := New("ks/", // trailing slash must be trimmed
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithScopedIndexField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
+		WithField[planObj]("by_name", "Name"),
+		WithScopedField[planObj]("by_acct_created", "AccountID", "CreatedAt"),
 	)
 	if err != nil {
 		t.Fatal(err)

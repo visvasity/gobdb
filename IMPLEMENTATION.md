@@ -3,7 +3,7 @@
 **Status:** Implementation plan (v1)
 **Module:** `github.com/visvasity/gobdb`
 **Companion:** [SPEC.md](./SPEC.md) (normative)
-**Last updated:** 2026-09-27
+**Last updated:** 2026-10-02
 
 This document describes *how* `gobdb` is built and in *what order*. It is not
 normative — [SPEC.md](./SPEC.md) is. The build is phase-gated: each phase
@@ -21,9 +21,10 @@ early and everything else builds on it. **Pagination is deferred** (SPEC §12).
 ```
 gobdb/
   doc.go        // package documentation (SPEC in prose)
-  gobdb.go     // Store, New, Option, WithType, WithIndexField, WithScopedIndexField,
+  gobdb.go     // Store, New, Option, WithType, WithField/WithSliceField,
+                //   WithScopedField/WithScopedSliceField, WithIndex (composite),
                 //   IndexDescriptor/IndexDesc/IndexChange/IndexChangeKind, errors
-  plan.go       // reflection: per-type index plan, field validation & extraction, stable-id validation
+  plan.go       // reflection: per-type index plan, field validation & extraction (incl. slice/[]byte), stable-id validation
   encode.go     // order-preserving base64 value encoder (+ typeName diagnostic)
   keys.go       // key builders (primary, global index, scoped index, manifest, meta)
   records.go    // on-disk gob records: manifest ([]manifestEntry), descriptor
@@ -57,7 +58,9 @@ Everything under one keyspace `<ks>`, type-namespaced:
 | metadata | `<ks>/meta/<tid>` | `IndexDescriptor` |
 
 `Set`/`Delete` reconcile indexes via the **manifest** — they never decode the
-stored object. `Reindex` enumerates `o/<tid>/` to rebuild.
+stored object. `Reindex` enumerates `o/<tid>/` to rebuild. A **multi-value (slice)**
+index field (SPEC §7.10) simply contributes one index key and one manifest entry
+per distinct element; the key layout and reconciliation are otherwise unchanged.
 
 ---
 
@@ -83,11 +86,18 @@ directly.
 **Build:**
 - `typeid(T)` from `reflect` (fully-qualified name).
 - The per-type **index plan**: from the registered options, resolve each global
-  index `{field, fieldIndex, kind}` and scoped index
-  `{scopeField, orderField, fieldIndices, kinds}`. Validate `T` is a struct, the
-  fields exist and are exported, and their types are in SPEC §5.
+  index `{field, fieldIndex, kind, repeated}` and scoped index
+  `{scopeField, orderField, fieldIndices, kinds, orderRepeated}`. Validate `T` is a
+  struct, the fields exist and are exported, and their types are in SPEC §5.
+- **Slice (multi-value) resolution** (SPEC §7.10): `resolveField` takes a
+  `wantSlice` flag fixed by the option — the slice options require a slice field
+  (`kind` = the *element* kind, `repeated = true`), the scalar options require a
+  scalar; a mismatch errors with a message steering to the right option. A `[]byte`
+  field is an ordinary per-byte slice under a slice option and rejected under a
+  scalar option. The scope field and composite fields are always scalar.
 - Field-value **extraction**: given a `reflect.Value` of `T`, read an indexed
-  field and hand it to the encoder.
+  field and hand it to the encoder — for a slice field, iterate and emit the
+  **deduplicated** per-element encodings (empty slice → none).
 - `encode.go`: the **order-preserving base64** value encoder over the alphabet
   `-0123456789A-Z_a-z` (SPEC §9.1) — big-endian 6-bit packing, zero-padded final
   group, no `=`. Per type: unsigned ints → `uint64` big-endian → 11 fixed chars;
@@ -105,8 +115,9 @@ enc(b)`) across negatives, all int widths, time, and arbitrary string bytes
 chars; the alphabet contains no `/`/`.`/`+`/space and the output never contains
 `+`; the plan is built correctly with stable ids; a non-key-safe or duplicate
 type/index id, an index before `WithType`, an unknown/unexported field, an
-unsupported field type, and a duplicate index registration each make `New`
-**return a non-nil error**.
+unsupported field type, a slice/scalar mismatch with the chosen option, a `[]byte`
+field under a scalar option, a slice scope or composite field, and a duplicate index
+registration each make `New` **return a non-nil error**.
 
 **Gate:** all pure functions and `New` validation pass before any kv code.
 
@@ -165,7 +176,10 @@ ErrUnknownIndex`; kv/gob errors stop iteration via `errp`.
 equality via `ListByField`; ties break by key; unindexed field / scoped-only field
 as global / `F` mismatch → `errp`; empty range; mid-iteration error propagation;
 the keys-only fast path (via a test `keyRanger` wrapper) yields the same keys as
-the value path, including an object key containing `+`.
+the value path, including an object key containing `+`. For a multi-value index
+(SPEC §7.10) `F` is the **element** type (slice type is rejected as a mismatch), and
+a range scan may yield a key **once per in-range element** while equality yields it
+at most once (covered in Phase 9).
 
 **Gate:** global scans return keys in correct field order.
 
@@ -244,6 +258,50 @@ that type.
 
 **Gate:** full suite, `go vet`, and `-race` all green.
 
+### Phase 9 — Multi-value (slice) indexes
+
+Added after the v1 core (alongside composite/partial indexes, SPEC §7.9), behind
+the existing seams — the manifest is already a list, so one index occupying several
+entries per object needs no new key layout or reconciliation path.
+
+**Build:**
+- `gobdb.go`: the option split — `WithField`/`WithScopedField` (scalar) and
+  `WithSliceField`/`WithScopedSliceField` (multi-value), thin wrappers over shared
+  `withGlobal`/`withScoped` carrying a `slice bool`.
+- `plan.go`: `resolveField(…, wantSlice)` enforces the slice/scalar match and
+  classifies a slice field to its **element** kind with `repeated = true` (SPEC
+  §7.10); `effectiveType` makes the index's scan type the element type;
+  `encodeSliceField` produces the **deduplicated** per-element encodings (empty
+  slice → none). `globalIndex.repeated` / `scopedIndex.orderRepeated` record it; the
+  scope field is resolved separately and must be scalar. `[]byte` is an ordinary
+  `[]uint8` slice under a slice option, rejected under a scalar option.
+- `store.go`: `computeEntries` expands a multi-value field into one manifest entry
+  per element (global, and scoped-order within the scalar scope), with the canonical
+  sort tie-breaking by `(Index, Enc, Enc2)` so an object's several entries are
+  deterministic.
+- `meta.go`: the descriptor records `IndexDesc.OrderRepeated`, and `sameEncoding`
+  compares it, so a scalar↔slice flip is `IndexChanged`; `descTypes` renders a slice
+  class as `[]type`.
+- No change to `keys.go`, `reconcile`, `Reindex`, or the keys-only `keyRanger` path:
+  each element is an ordinary index key, and stale removal is the same manifest diff.
+
+**Tests (`slice_test.go`, plus `New` errors in `plan_test.go`):** a `[]string`
+equality index lists an object under each **deduped** element, excludes an empty
+slice, and tracks add/remove on overwrite; a `[]int64` **range** uses element
+(`int64`) bounds and yields a key **once per in-range element** (documented
+duplicate); a scoped `[]time.Time` order field orders per-element within its scope
+and stays scope-isolated; the scan element type must be the element type, not the
+slice type; `Reindex` backfills a multi-value index over pre-existing objects; a
+scalar↔slice change is detected via `OrderRepeated`; the keyRanger fast path matches
+the value path including the duplicate-yielding range; a `[]byte` field under
+`WithSliceField` is a per-byte index scanned with element type `byte`; and every
+option/field mismatch (slice via scalar method, scalar via slice method, slice
+scope, slice composite field, `[]byte` under a scalar method) makes `New` error.
+
+**Gate:** multi-value equality/range/scoped scans correct (with documented duplicate
+keys), dedup and empty-slice handling correct, drift detection distinguishes
+scalar from slice, and the full suite stays green under `-race`.
+
 ---
 
 ## 5. Review gates
@@ -251,7 +309,10 @@ that type.
 Implementation proceeds one phase at a time; after each phase the work stops for
 review, and a phase begins only after the previous gate is approved. Phases 1–5
 constitute a usable indexed store (put/get/delete + global and scoped ordered/
-equality scans); Phases 6–7 add evolution detection and backfill.
+equality scans); Phases 6–7 add evolution detection and backfill; Phase 8 hardens.
+Composite/partial indexes (SPEC §7.9) and multi-value (slice) indexes (SPEC §7.10,
+Phase 9) were added after the v1 core, behind the same seams (the descriptor, the
+list-shaped manifest, and the scan functions) without changing the key layout.
 
 ---
 

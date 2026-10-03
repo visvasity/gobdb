@@ -54,7 +54,7 @@ func TestRandomizedInvariants(t *testing.T) {
 
 	// Reindex under a reduced registration (drop by_seq and the scoped index) over
 	// the same keyspace + data, then verify consistency against the new plan.
-	reduced, err := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
+	reduced, err := New("app", WithType[planObj]("obj"), WithField[planObj]("by_name", "Name"))
 	if err != nil {
 		t.Fatal(err)
 	}

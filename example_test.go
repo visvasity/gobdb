@@ -27,8 +27,8 @@ type Account struct {
 func Example() {
 	store, err := gobdb.New("app/accounts",
 		gobdb.WithType[Account]("account"),
-		gobdb.WithIndexField[Account]("by_email", "Email"),
-		gobdb.WithScopedIndexField[Account]("by_org_created", "OrgID", "CreatedAt"),
+		gobdb.WithField[Account]("by_email", "Email"),
+		gobdb.WithScopedField[Account]("by_org_created", "OrgID", "CreatedAt"),
 	)
 	if err != nil {
 		log.Fatal(err)

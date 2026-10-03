@@ -23,15 +23,15 @@ func reindex(t *testing.T, db kv.Database, s *Store, typeID string) {
 func TestReindexBackfillsNewIndex(t *testing.T) {
 	db := newTestDB()
 	// "before" build indexes only by_name.
-	before, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
+	before, _ := New("app", WithType[planObj]("obj"), WithField[planObj]("by_name", "Name"))
 	setObj(t, db, before, "k1", &planObj{AccountID: "a", CreatedAt: time.Unix(1, 0), Seq: 10, Name: "n1"})
 	setObj(t, db, before, "k2", &planObj{AccountID: "a", CreatedAt: time.Unix(2, 0), Seq: 20, Name: "n2"})
 
 	// "after" build adds a global index by_seq.
 	after, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithIndexField[planObj]("by_seq", "Seq"),
+		WithField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_seq", "Seq"),
 	)
 	// Before reindex, the new index is empty.
 	if keys, _ := collectAscByField[planObj, int64](t, db, after, "Seq", nil, nil); len(keys) != 0 {
@@ -56,8 +56,8 @@ func TestReindexDropsDeregisteredIndex(t *testing.T) {
 	db := newTestDB()
 	before, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
-		WithIndexField[planObj]("by_seq", "Seq"),
+		WithField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_seq", "Seq"),
 	)
 	setObj(t, db, before, "k1", &planObj{AccountID: "a", CreatedAt: time.Unix(1, 0), Seq: 10, Name: "n1"})
 	tid := tidOf[planObj](before)
@@ -66,7 +66,7 @@ func TestReindexDropsDeregisteredIndex(t *testing.T) {
 		t.Fatal("precondition: by_seq entry should exist")
 	}
 
-	after, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
+	after, _ := New("app", WithType[planObj]("obj"), WithField[planObj]("by_name", "Name"))
 	reindex(t, db, after, "obj")
 
 	if rawKeyExists(t, db, after.globalIndexKey(tid, "by_seq", encodeInt64(10), "k1")) {
@@ -134,7 +134,7 @@ func TestReindexRestoresMissingEntry(t *testing.T) {
 func TestReindexChunked(t *testing.T) {
 	db := newTestDB()
 	// "before" indexes only by_name; "after" adds by_seq and the scoped index.
-	before, _ := New("app", WithType[planObj]("obj"), WithIndexField[planObj]("by_name", "Name"))
+	before, _ := New("app", WithType[planObj]("obj"), WithField[planObj]("by_name", "Name"))
 	const n = 25
 	for i := int64(0); i < n; i++ {
 		setObj(t, db, before, keyForSeq(i), &planObj{AccountID: "a", CreatedAt: time.Unix(i, 0), Seq: i, Name: keyForSeq(i)})
@@ -162,9 +162,9 @@ func TestReindexIsolation(t *testing.T) {
 	db := newTestDB()
 	s, _ := New("app",
 		WithType[planObj]("obj"),
-		WithIndexField[planObj]("by_name", "Name"),
+		WithField[planObj]("by_name", "Name"),
 		WithType[acctObj]("acct"),
-		WithIndexField[acctObj]("by_rank", "Rank"),
+		WithField[acctObj]("by_rank", "Rank"),
 	)
 	setObj(t, db, s, "o1", &planObj{AccountID: "a", CreatedAt: time.Unix(1, 0), Seq: 1, Name: "n"})
 	withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
