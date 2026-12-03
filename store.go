@@ -13,20 +13,12 @@ import (
 	"github.com/visvasity/kv/kvutil"
 )
 
-// planFor returns the index plan registered for t, or nil if there is none. It
-// freezes the Store first: every data-plane operation resolves its plan through
-// here, so the registry can no longer change once one has run, and the lock-free
-// map read is safe for concurrent use.
-func (s *Store) planFor(t reflect.Type) *typePlan {
-	s.freeze()
-	return s.plans[t]
-}
-
 // planOf resolves the index plan for t, or reports ErrUnregisteredType if t was
-// not registered with WithType. Every stored type must be registered, so its
-// on-disk namespace is a caller-assigned stable id.
+// not registered with WithType (SPEC §3.2, §7.2). Every stored type must be
+// registered, so its on-disk namespace is a caller-assigned stable id. The plans
+// map is written only by New, so this read is safe for concurrent use.
 func (s *Store) planOf(t reflect.Type) (*typePlan, error) {
-	tp := s.planFor(t)
+	tp := s.plans[t]
 	if tp == nil {
 		return nil, fmt.Errorf("%w: %s (register it with WithType)", ErrUnregisteredType, typeString(t))
 	}

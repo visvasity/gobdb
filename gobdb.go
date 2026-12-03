@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Visvasity LLC
 
 // This file defines the public configuration surface: the Store, its
-// construction via New, later registration via Register, the With… options,
-// the sentinel errors, and the persisted-metadata types used by the
+// construction via New and the WithType/WithField/WithScopedField
+// options, the sentinel errors, and the persisted-metadata types used by the
 // maintenance plane. The reflection-driven index plan lives in plan.go and the
 // order-preserving encodings live in encode.go. The package overview is in
 // doc.go.
@@ -12,11 +12,8 @@ package gobdb
 import (
 	"errors"
 	"fmt"
-	"log/slog"
 	"reflect"
 	"strings"
-	"sync"
-	"sync/atomic"
 )
 
 // Sentinel errors, comparable with errors.Is. A missing object is reported as
@@ -32,33 +29,17 @@ var (
 	// ErrUnregisteredType indicates a data-plane operation named a type that was
 	// not registered with WithType (SPEC §3.2, §7.2).
 	ErrUnregisteredType = errors.New("gobdb: unregistered type")
-	// ErrFrozen indicates a type or index registration on a Store that has already
-	// been used. Registering later would leave objects written so far missing from
-	// the new index, and scans of it silently incomplete, so it is refused.
-	ErrFrozen = errors.New("gobdb: index config is frozen")
 )
 
 // Store is configuration only: a single keyspace plus the reflection-derived
 // index registry. It performs no I/O and owns no transactions; storage flows in
-// per call.
-//
-// The registry is open to registration — by New and by Register — until the
-// Store is first used by a data-plane or maintenance-plane operation; that first
-// use freezes it for good. A Store is safe for concurrent use, including
-// registrations racing its first use.
+// per call. A Store is safe for concurrent use once constructed (SPEC §2, §8).
 type Store struct {
 	// keyspace is the exclusive key prefix under which all records live, with any
 	// trailing "/" trimmed (SPEC §4).
 	keyspace string
-	// mu serializes registrations with each other and with the transition to
-	// frozen, so no registration can be in flight once frozen is set.
-	mu sync.Mutex
-	// frozen is set, under mu, by the first operation that reads the registry and
-	// is never cleared. Once it is set the maps below are immutable, which is what
-	// lets every later operation read them without locking.
-	frozen atomic.Bool
 	// plans holds the per-type index plan, keyed by the reflect.Type of T. It is
-	// written only under mu while the Store is not frozen.
+	// populated entirely by New and never mutated afterward.
 	plans map[reflect.Type]*typePlan
 	// byTID indexes the same plans by their stable type id, for lookups by the
 	// type id string carried in IndexChange.TypeID and taken by the maintenance
@@ -97,70 +78,6 @@ func New(keyspace string, opts ...Option) (*Store, error) {
 	return s, nil
 }
 
-// Register adds types and indexes to a Store built earlier by New, taking the
-// same options as New, so that independent packages can each contribute their
-// own registrations to one shared Store. A type registered by New or by an
-// earlier Register may be given further indexes; everything that is an error in
-// New (a duplicate id, an unknown field, …) is an error here too.
-//
-// Register is all-or-nothing: on error none of opts takes effect. It MUST be
-// called before the Store is first used: once any data-plane or maintenance-plane
-// operation has run on the Store, Register returns ErrFrozen.
-func Register(s *Store, opts ...Option) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.frozen.Load() {
-		slog.Warn("gobdb: Register called on a store that is already in use", "keyspace", s.keyspace, "err", ErrFrozen)
-		return ErrFrozen
-	}
-	// Apply the options to a private copy of the registry and adopt it only if
-	// every one succeeds, so a failing option cannot leave half a batch behind.
-	scratch := &Store{
-		keyspace: s.keyspace,
-		plans:    make(map[reflect.Type]*typePlan, len(s.plans)),
-		byTID:    make(map[string]*typePlan, len(s.byTID)),
-	}
-	for _, tp := range s.plans {
-		c := tp.clone()
-		scratch.plans[c.rtype] = c
-		scratch.byTID[c.tid] = c
-	}
-	for _, o := range opts {
-		if err := o(scratch); err != nil {
-			slog.Warn("gobdb: Register rejected the whole batch because of a bad registration", "keyspace", s.keyspace, "err", err)
-			return fmt.Errorf("gobdb: %w", err)
-		}
-	}
-	s.plans, s.byTID = scratch.plans, scratch.byTID
-	return nil
-}
-
-// configure runs one registration step with the registry locked, or reports
-// ErrFrozen if the Store has already been used. Every Option goes through it, so
-// an Option applied directly to a Store is checked the same way as one passed to
-// New or Register.
-func (s *Store) configure(fn func() error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.frozen.Load() {
-		slog.Warn("gobdb: registration option applied to a store that is already in use", "keyspace", s.keyspace, "err", ErrFrozen)
-		return ErrFrozen
-	}
-	return fn()
-}
-
-// freeze closes the registry to further registration. It is called by every
-// operation before it reads the registry. Taking mu waits out a registration in
-// flight, so after freeze returns the registry never changes again.
-func (s *Store) freeze() {
-	if s.frozen.Load() {
-		return
-	}
-	s.mu.Lock()
-	s.frozen.Store(true)
-	s.mu.Unlock()
-}
-
 // WithType registers the Go type T under the stable type id typeID, the on-disk
 // namespace for all of T's records (SPEC §4, §9). typeID MUST be non-empty and
 // key-safe (see validateID) and unique within the Store; it is chosen by the
@@ -172,10 +89,8 @@ func (s *Store) freeze() {
 // still fully storable (primary + empty manifest, no indexes).
 func WithType[T any](typeID string) Option {
 	return func(s *Store) error {
-		return s.configure(func() error {
-			_, err := s.registerType(reflect.TypeFor[T](), typeID)
-			return err
-		})
+		_, err := s.registerType(reflect.TypeFor[T](), typeID)
+		return err
 	}
 }
 
@@ -210,20 +125,18 @@ func WithSliceField[T any](indexID, field string) Option {
 // WithSliceField (slice==true).
 func withGlobal[T any](indexID, field string, slice bool) Option {
 	return func(s *Store) error {
-		return s.configure(func() error {
-			tp, err := s.registeredPlan(reflect.TypeFor[T]())
-			if err != nil {
-				return err
-			}
-			if err := validateID("index", indexID); err != nil {
-				return err
-			}
-			gi, err := tp.resolveGlobal(indexID, field, slice)
-			if err != nil {
-				return err
-			}
-			return tp.addGlobal(gi)
-		})
+		tp, err := s.registeredPlan(reflect.TypeFor[T]())
+		if err != nil {
+			return err
+		}
+		if err := validateID("index", indexID); err != nil {
+			return err
+		}
+		gi, err := tp.resolveGlobal(indexID, field, slice)
+		if err != nil {
+			return err
+		}
+		return tp.addGlobal(gi)
 	}
 }
 
@@ -259,20 +172,18 @@ func WithScopedSliceField[T any](indexID, scopeField, orderField string) Option 
 // WithScopedSliceField (orderSlice==true).
 func withScoped[T any](indexID, scopeField, orderField string, orderSlice bool) Option {
 	return func(s *Store) error {
-		return s.configure(func() error {
-			tp, err := s.registeredPlan(reflect.TypeFor[T]())
-			if err != nil {
-				return err
-			}
-			if err := validateID("index", indexID); err != nil {
-				return err
-			}
-			si, err := tp.resolveScoped(indexID, scopeField, orderField, orderSlice)
-			if err != nil {
-				return err
-			}
-			return tp.addScoped(si)
-		})
+		tp, err := s.registeredPlan(reflect.TypeFor[T]())
+		if err != nil {
+			return err
+		}
+		if err := validateID("index", indexID); err != nil {
+			return err
+		}
+		si, err := tp.resolveScoped(indexID, scopeField, orderField, orderSlice)
+		if err != nil {
+			return err
+		}
+		return tp.addScoped(si)
 	}
 }
 
@@ -293,20 +204,18 @@ func withScoped[T any](indexID, scopeField, orderField string, orderSlice bool) 
 // WithSliceField for a multi-value index.
 func WithIndex[T any](name string, keep func(*T) bool, fields ...string) Option {
 	return func(s *Store) error {
-		return s.configure(func() error {
-			tp, err := s.registeredPlan(reflect.TypeFor[T]())
-			if err != nil {
-				return err
-			}
-			if err := validateID("index", name); err != nil {
-				return err
-			}
-			ci, err := tp.resolveComposite(name, wrapKeep(keep), fields)
-			if err != nil {
-				return err
-			}
-			return tp.addComposite(ci)
-		})
+		tp, err := s.registeredPlan(reflect.TypeFor[T]())
+		if err != nil {
+			return err
+		}
+		if err := validateID("index", name); err != nil {
+			return err
+		}
+		ci, err := tp.resolveComposite(name, wrapKeep(keep), fields)
+		if err != nil {
+			return err
+		}
+		return tp.addComposite(ci)
 	}
 }
 

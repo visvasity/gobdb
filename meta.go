@@ -133,10 +133,8 @@ func SyncIndexes(ctx context.Context, s *Store, db kv.Database, typeID string) e
 }
 
 // planByTypeID returns the plan with the given stable type id, or nil if no such
-// type is registered. Like planFor it freezes the Store first; it is how
-// SyncIndexes and Reindex resolve their type.
+// type is registered.
 func (s *Store) planByTypeID(typeID string) *typePlan {
-	s.freeze()
 	return s.byTID[typeID]
 }
 
@@ -154,9 +152,6 @@ func (s *Store) syncOne(ctx context.Context, rw kv.ReadWriter, tp *typePlan) err
 // read-only: nothing is written, even for a type seen for the first time. The
 // result is empty when everything is in sync, and is sorted deterministically.
 func CheckIndexes(ctx context.Context, s *Store, db kv.Database) ([]IndexChange, error) {
-	// The report compares against the whole registry, so the registry must be
-	// final: a type registered afterwards would have been reported as removed.
-	s.freeze()
 	stored, err := s.readDescriptors(ctx, db)
 	if err != nil {
 		return nil, err
