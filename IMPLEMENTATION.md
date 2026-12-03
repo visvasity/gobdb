@@ -21,7 +21,7 @@ early and everything else builds on it. **Pagination is deferred** (SPEC §12).
 ```
 gobdb/
   doc.go        // package documentation (SPEC in prose)
-  gobdb.go     // Store, New, Option, WithType, WithField/WithSliceField,
+  gobdb.go     // Store, New, Register (freeze on first use), Option, WithType, WithField/WithSliceField,
                 //   WithScopedField/WithScopedSliceField, WithIndex (composite),
                 //   IndexDescriptor/IndexDesc/IndexChange/IndexChangeKind, errors
   plan.go       // reflection: per-type index plan, field validation & extraction (incl. slice/[]byte), stable-id validation
@@ -301,6 +301,35 @@ scope, slice composite field, `[]byte` under a scalar method) makes `New` error.
 **Gate:** multi-value equality/range/scoped scans correct (with documented duplicate
 keys), dedup and empty-slice handling correct, drift detection distinguishes
 scalar from slice, and the full suite stays green under `-race`.
+
+### Phase 10 — `Register` and the freeze
+
+Lets independent packages add their own types and indexes to a shared Store
+after `New`, without admitting a registry that changes under running operations
+(SPEC §7.1.1).
+
+**Build:**
+- `gobdb.go`: `Register(s, opts...)` applies the options to a private copy of
+  the registry (`typePlan.clone`) and adopts it only if all succeed, so a batch
+  is all-or-nothing. The Store gains a mutex and an atomic `frozen` flag; every
+  option runs through `configure`, which holds the mutex and returns `ErrFrozen`
+  once frozen — so an option applied directly to a Store is checked too.
+- `freeze` sets the flag under the same mutex, so no registration is in flight
+  once it returns and the registry maps are immutable from then on; operations
+  keep reading them without locking, at the cost of one atomic load.
+- The registry lookups freeze before reading: `planFor` (`Set`/`Get`/`Delete`
+  and every scan), `planByTypeID` (`SyncIndexes`, `Reindex`), and `CheckIndexes`
+  itself, which reads the whole registry.
+
+**Tests (`register_test.go`):** `Register` adds a type and adds an index to an
+existing type, both usable like `New`'s; it rejects what `New` rejects, including
+clashes with earlier registrations; a failing batch leaves nothing behind; after
+each kind of first use `Register` and a directly-applied option return
+`ErrFrozen` and change nothing; and registrations racing first uses are clean
+under `-race`, each either fully applied or refused.
+
+**Gate:** no registration can succeed after a first use; the suite stays green
+under `-race`.
 
 ---
 

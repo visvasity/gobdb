@@ -112,7 +112,7 @@ func (s *Store) scanKeys(ctx context.Context, r kv.Reader, base, beg, end string
 // reports ErrUnknownIndex (into errp) when the type is unregistered, no global
 // index is on field, or F mismatches (SPEC §7.5).
 func (s *Store) globalIndexForField(t reflect.Type, field string, ftype reflect.Type, errp *error) (tid string, gi *globalIndex, ok bool) {
-	tp := s.plans[t]
+	tp := s.planFor(t)
 	if tp == nil {
 		*errp = fmt.Errorf("%w: type %s is not registered", ErrUnknownIndex, typeString(t))
 		return "", nil, false
@@ -135,7 +135,7 @@ func (s *Store) globalIndexForField(t reflect.Type, field string, ftype reflect.
 // errp) when the type is unregistered, no scoped index is on that pair, or S/F
 // mismatch (SPEC §7.6).
 func (s *Store) scopedIndexForPair(t reflect.Type, scopeField, orderField string, stype, ftype reflect.Type, errp *error) (tid string, si *scopedIndex, ok bool) {
-	tp := s.plans[t]
+	tp := s.planFor(t)
 	if tp == nil {
 		*errp = fmt.Errorf("%w: type %s is not registered", ErrUnknownIndex, typeString(t))
 		return "", nil, false
@@ -254,7 +254,7 @@ func ListByScopedField[T any, S any, F any](ctx context.Context, s *Store, r kv.
 // ErrUnknownIndex (into errp) when the type is unregistered or has no such
 // composite index (SPEC §7.9).
 func (s *Store) compositeIndexFor(t reflect.Type, name string, errp *error) (string, *compositeIndex, bool) {
-	tp := s.plans[t]
+	tp := s.planFor(t)
 	if tp == nil {
 		*errp = fmt.Errorf("%w: type %s is not registered", ErrUnknownIndex, typeString(t))
 		return "", nil, false

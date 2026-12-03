@@ -91,7 +91,9 @@ document are to be interpreted as described in RFC 2119.
 - **Descriptor** — the persisted description of a type's registered indexes, used
   to detect index evolution (§7.7).
 - **Store** — configuration (one keyspace + the index registry). It performs no
-  I/O and owns no transactions; storage flows in per call.
+  I/O and owns no transactions; storage flows in per call. Its registry accepts
+  registrations until the Store is first used, and is **frozen** from then on
+  (§7.1.1).
 - **Data plane / maintenance plane** — see §6.
 
 ---
@@ -302,7 +304,8 @@ limit (§7.8).
 ### 7.1 New and options
 
 `New(keyspace, opts...)` builds a Store from configuration only — no I/O, no
-`kv.Database`. Options:
+`kv.Database`. More registrations MAY be added afterwards with `Register`, until
+the Store is first used (§7.1.1). Options:
 
 - `WithType[T](typeID)` registers `T` under the **stable type id** `typeID`, the
   on-disk namespace for all of `T`'s records (§9). A type must be registered here
@@ -348,6 +351,40 @@ the chosen option (§7.10), a slice scope or composite field (§7.10), or a dupl
 index registration (by id, by global source field, or by scoped
 `(scopeField, orderField)` pair). On error `New` returns a nil `*Store`. Because misconfiguration is a programmer error surfaced at
 startup, callers **SHOULD** treat a `New` error as fatal.
+
+#### 7.1.1 Register and the freeze
+
+`Register(s, opts...)` adds types and indexes to a Store built earlier by `New`.
+It takes the same options, so independent packages can each contribute their own
+registrations to one shared Store. Its rules are those of `New`: a type
+registered by `New` or by an earlier `Register` MAY be given further indexes, and
+every configuration error of `New` — including a clash with an earlier
+registration — is an error of `Register`. `Register` is **all-or-nothing**: on
+error none of its options takes effect.
+
+Registration is confined to the time before the Store is used. The **first
+data-plane or maintenance-plane operation** on a Store — `Set`, `Get`, `Delete`,
+any scan, `CheckIndexes`, `SyncIndexes`, or `Reindex` — **freezes** its registry
+permanently, whether or not that operation succeeds. (A scan freezes when its
+iterator is first ranged over, not when the scan function returns it; a `Set`,
+`Get`, or `Delete` rejected for an invalid key or a nil value does not freeze.)
+A registration on a frozen Store **MUST** fail with `ErrFrozen` and change
+nothing; this holds for `Register` and equally for an `Option` applied to the
+Store directly.
+
+The freeze is what keeps registration safe. An index registered after objects
+were written would be missing those objects, and — there being no build-state
+gating (§12) — scans of it would be silently incomplete; `CheckIndexes` run
+before the last registration would report the not-yet-registered types as
+removed; and a `Reindex` running across a registration would reconcile its later
+objects against an outdated index set. Refusing loudly makes all three
+unreachable. Indexes that are new relative to the **stored** data — registered in
+this build but not present when the data was written — are still handled as
+before, by `CheckIndexes` and `Reindex` at startup (§7.7, §7.8).
+
+A Store is safe for concurrent use throughout, including registrations racing
+its first use: each such registration either takes effect in full before the
+freeze or fails with `ErrFrozen`.
 
 ### 7.2 Set — create or overwrite (the core operation)
 
@@ -669,7 +706,8 @@ import (
 )
 
 // Store is configuration only (a keyspace + the index registry); it performs no
-// I/O and owns no transactions. Safe for concurrent use.
+// I/O and owns no transactions. Its registry is frozen by its first use (§7.1.1).
+// Safe for concurrent use.
 type Store struct { /* unexported */ }
 
 // Option configures a Store; an invalid option makes New return an error.
@@ -681,6 +719,11 @@ type Option func(*Store) error
 // unsupported field type, a slice/scalar mismatch with the chosen option, a slice
 // scope or composite field, duplicate).
 func New(keyspace string, opts ...Option) (*Store, error)
+
+// Register adds types and indexes to an existing Store, with the options and the
+// errors of New, all-or-nothing. It returns ErrFrozen once the Store has been
+// used by any data-plane or maintenance-plane operation (§7.1.1).
+func Register(s *Store, opts ...Option) error
 
 // WithType registers T under the stable, key-safe type id typeID (the on-disk
 // namespace), independent of T's Go package path and name. Required before
@@ -808,6 +851,7 @@ var (
 	ErrInvalidKey       error // empty key or a key containing NUL
 	ErrUnknownIndex     error // scan named an index not registered for T, or F/S mismatched
 	ErrUnregisteredType error // Set/Get/Delete named a type not registered with WithType
+	ErrFrozen           error // a type or index was registered after the Store's first use
 )
 ```
 

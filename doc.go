@@ -17,6 +17,11 @@
 // field, or moving a package, does not change the stored layout. Scans, however,
 // address an index by its source field name.
 //
+// Registrations are passed to [New], and more may be added with [Register] so
+// that independent packages can each contribute their own to one shared Store.
+// The first data-plane or maintenance-plane operation on a Store freezes its
+// registry; a registration after that fails with [ErrFrozen].
+//
 // # Two planes
 //
 // Data-plane operations — [Set], [Get], [Delete], and the scans — take a caller

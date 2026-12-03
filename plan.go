@@ -4,6 +4,7 @@ package gobdb
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
 	"time"
 )
@@ -68,8 +69,8 @@ type compositeIndex struct {
 // on-disk id, its Go name (diagnostic), and the resolved indexes. Global and
 // scoped indexes are keyed by stable id and also by source field(s) so scans can
 // address them by field name (SPEC §7.5, §7.6); composite indexes are keyed by
-// stable name and addressed by name (SPEC §7.9). It is built by New and never
-// mutated afterward (SPEC §7.1).
+// stable name and addressed by name. It is built up by registrations and is
+// immutable once the Store is frozen.
 type typePlan struct {
 	rtype      reflect.Type
 	goType     string // Go fully-qualified name (PkgPath + "." + Name), diagnostic
@@ -83,6 +84,19 @@ type typePlan struct {
 	// that these keys are unique, so a field name names exactly one index.
 	globalByField map[string]*globalIndex
 	scopedByPair  map[[2]string]*scopedIndex
+}
+
+// clone returns a copy of tp that can gain indexes without affecting tp. The
+// resolved indexes themselves are never modified after they are built, so the
+// copy shares them.
+func (tp *typePlan) clone() *typePlan {
+	c := *tp
+	c.globals = maps.Clone(tp.globals)
+	c.scopeds = maps.Clone(tp.scopeds)
+	c.composites = maps.Clone(tp.composites)
+	c.globalByField = maps.Clone(tp.globalByField)
+	c.scopedByPair = maps.Clone(tp.scopedByPair)
+	return &c
 }
 
 // hasIndexID reports whether id is already used by any index (global, scoped, or
