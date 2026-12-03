@@ -35,7 +35,7 @@ var (
 	// ErrFrozen indicates a type or index registration on a Store that has already
 	// been used. Registering later would leave objects written so far missing from
 	// the new index, and scans of it silently incomplete, so it is refused.
-	ErrFrozen = errors.New("gobdb: store is frozen")
+	ErrFrozen = errors.New("gobdb: index config is frozen")
 )
 
 // Store is configuration only: a single keyspace plus the reflection-derived
