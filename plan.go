@@ -101,6 +101,11 @@ func (tp *typePlan) clone() *typePlan {
 	return &c
 }
 
+// numIndexes returns the number of indexes registered on the type.
+func (tp *typePlan) numIndexes() int {
+	return len(tp.globals) + len(tp.scopeds) + len(tp.composites)
+}
+
 // hasIndexID reports whether id is already used by any index (global, scoped, or
 // composite) — index ids share one namespace within a type.
 func (tp *typePlan) hasIndexID(id string) bool {
@@ -171,7 +176,7 @@ var errNotBuilding = errors.New("options take effect only through New or Registe
 func (s *Store) registerType(t reflect.Type, typeID string) (*typePlan, error) {
 	r := s.building
 	if r == nil {
-		slog.Warn("gobdb: type registration applied to a store directly", "keyspace", s.keyspace, "type", typeString(t), "err", errNotBuilding)
+		slog.Error("gobdb: type registration applied to a store directly", "keyspace", s.keyspace, "type", typeString(t), "err", errNotBuilding)
 		return nil, errNotBuilding
 	}
 	if t.Kind() != reflect.Struct {
@@ -205,7 +210,7 @@ func (s *Store) registerType(t reflect.Type, typeID string) (*typePlan, error) {
 // WithType (indexes require an explicit stable type id, SPEC §7.1).
 func (s *Store) registeredPlan(t reflect.Type) (*typePlan, error) {
 	if s.building == nil {
-		slog.Warn("gobdb: index registration applied to a store directly", "keyspace", s.keyspace, "type", typeString(t), "err", errNotBuilding)
+		slog.Error("gobdb: index registration applied to a store directly", "keyspace", s.keyspace, "type", typeString(t), "err", errNotBuilding)
 		return nil, errNotBuilding
 	}
 	tp, ok := s.building.plans[t]

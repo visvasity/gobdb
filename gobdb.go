@@ -125,11 +125,16 @@ func New(keyspace string, opts ...Option) (*Store, error) {
 //
 // Register is all-or-nothing: on error none of opts takes effect.
 //
-// Register may be called at any time, concurrently with other operations. One
-// already running keeps using the registry it started with. Objects written
-// before an index is registered have no entries in it, so scans of that index
-// miss them until Reindex reconciles the type.
-func Register(s *Store, opts ...Option) error {
+// Register may be called at any time, concurrently with other operations.
+// Objects written before an index is registered have no entries in it, so scans
+// of that index miss them until Reindex reconciles the type. indexChanged reports
+// whether Register added an index to a type that was already registered, which
+// is when objects written through this Store may lack the new index; Reindex
+// each such type, which is safe to do while other operations continue. A type
+// that is new to this Store has no objects written through it, so registering
+// one does not set indexChanged; data stored by earlier runs is reconciled with
+// CheckIndexes and Reindex as at startup.
+func Register(s *Store, opts ...Option) (indexChanged bool, err error) {
 	for {
 		// Apply the options to a private copy of the current registry and adopt it
 		// only if every one succeeds, so a failing option cannot leave half a batch
@@ -139,14 +144,25 @@ func Register(s *Store, opts ...Option) error {
 		scratch := &Store{keyspace: s.keyspace, building: cur.clone()}
 		for _, o := range opts {
 			if err := o(scratch); err != nil {
-				slog.Warn("gobdb: Register rejected the whole batch because of a bad registration", "keyspace", s.keyspace, "err", err)
-				return fmt.Errorf("gobdb: %w", err)
+				slog.Error("gobdb: Register rejected the whole batch because of a bad registration", "keyspace", s.keyspace, "err", err)
+				return false, fmt.Errorf("gobdb: %w", err)
 			}
 		}
 		if s.reg.CompareAndSwap(cur, scratch.building) {
-			return nil
+			return addsIndexes(cur, scratch.building), nil
 		}
 	}
+}
+
+// addsIndexes reports whether next has an index on a type of prev that prev
+// does not have. Registration only ever adds, so comparing counts suffices.
+func addsIndexes(prev, next *registry) bool {
+	for t, tp := range prev.plans {
+		if next.plans[t].numIndexes() != tp.numIndexes() {
+			return true
+		}
+	}
+	return false
 }
 
 // WithType registers the Go type T under the stable type id typeID, the on-disk

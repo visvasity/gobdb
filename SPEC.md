@@ -368,12 +368,23 @@ reconciled with `Reindex` (§7.8). This is the same situation as an index new
 relative to the stored data at startup, and is detected and handled the same
 way, by `CheckIndexes` and `Reindex` (§7.7).
 
+`Register` returns `indexChanged`, which is true exactly when the batch added an
+index to a type that was registered before the call. Only such a type can have
+objects written through this Store without the new index, so the application
+`Reindex`es each type it gave a new index, without stopping other operations. A
+type new to the Store has had nothing written through it; its stored data from
+earlier runs is the business of `CheckIndexes` and `Reindex` as at startup.
+
 The registry is an immutable snapshot that `Register` replaces atomically, so
 `Register` is safe to run concurrently with any operation, including another
 `Register`. An operation already running keeps using the snapshot it started
 with; in particular, a `Reindex` reconciles against the index set registered when
-it began. An `Option` takes effect only through `New` or `Register`; one applied
-to a Store directly fails.
+it began. A `Set` is the exception: if the registry changed while it ran, it
+redoes its writes, within the same transaction, with the newer registry. Without
+that, a `Set` that picked its index plan before a `Register` and read the
+object's manifest after a following `Reindex` had reconciled the object would
+leave it missing from the new index permanently. An `Option` takes effect only
+through `New` or `Register`; one applied to a Store directly fails.
 
 ### 7.2 Set — create or overwrite (the core operation)
 
@@ -709,8 +720,9 @@ type Option func(*Store) error
 func New(keyspace string, opts ...Option) (*Store, error)
 
 // Register adds types and indexes to an existing Store, with the options and the
-// errors of New, all-or-nothing (§7.1.1).
-func Register(s *Store, opts ...Option) error
+// errors of New, all-or-nothing. indexChanged reports an index added to a type
+// registered before the call; Reindex each such type (§7.1.1).
+func Register(s *Store, opts ...Option) (indexChanged bool, err error)
 
 // WithType registers T under the stable, key-safe type id typeID (the on-disk
 // namespace), independent of T's Go package path and name. Required before

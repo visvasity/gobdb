@@ -4,6 +4,7 @@ package gobdb
 
 import (
 	"context"
+	"io"
 	"reflect"
 	"sync"
 	"testing"
@@ -21,10 +22,10 @@ func TestRegisterAddsTypesAndIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Register(s, WithField[planObj]("by_seq", "Seq")); err != nil {
+	if _, err := Register(s, WithField[planObj]("by_seq", "Seq")); err != nil {
 		t.Fatalf("Register index on existing type: %v", err)
 	}
-	if err := Register(s, WithType[acctObj]("acct"), WithField[acctObj]("by_rank", "Rank")); err != nil {
+	if _, err := Register(s, WithType[acctObj]("acct"), WithField[acctObj]("by_rank", "Rank")); err != nil {
 		t.Fatalf("Register new type: %v", err)
 	}
 
@@ -67,7 +68,7 @@ func TestRegisterErrors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := Register(s, c.opts...); err == nil {
+			if _, err := Register(s, c.opts...); err == nil {
 				t.Fatal("Register succeeded, want an error")
 			}
 		})
@@ -82,7 +83,7 @@ func TestRegisterIsAllOrNothing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = Register(s,
+	_, err = Register(s,
 		WithType[acctObj]("acct"),
 		WithField[planObj]("by_name", "Name"),
 		WithField[acctObj]("ix", "Nope"), // fails
@@ -91,7 +92,7 @@ func TestRegisterIsAllOrNothing(t *testing.T) {
 		t.Fatal("Register with a bad option succeeded")
 	}
 	// Had the first two options stuck, both of these would be duplicates.
-	if err := Register(s, WithType[acctObj]("acct"), WithField[planObj]("by_name", "Name")); err != nil {
+	if _, err := Register(s, WithType[acctObj]("acct"), WithField[planObj]("by_name", "Name")); err != nil {
 		t.Errorf("Register after a failed batch: %v (the failed batch left registrations behind)", err)
 	}
 }
@@ -108,10 +109,10 @@ func TestRegisterAfterUse(t *testing.T) {
 	setObj(t, db, s, "k2", &planObj{CreatedAt: time.Unix(1, 0), Seq: 2, Name: "b"})
 	setObj(t, db, s, "k1", &planObj{CreatedAt: time.Unix(1, 0), Seq: 1, Name: "a"})
 
-	if err := Register(s, WithField[planObj]("by_seq", "Seq")); err != nil {
+	if _, err := Register(s, WithField[planObj]("by_seq", "Seq")); err != nil {
 		t.Fatalf("Register index after use: %v", err)
 	}
-	if err := Register(s, WithType[acctObj]("acct")); err != nil {
+	if _, err := Register(s, WithType[acctObj]("acct")); err != nil {
 		t.Fatalf("Register type after use: %v", err)
 	}
 
@@ -142,8 +143,8 @@ func TestRegisterConcurrently(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		var regIndex, regType error
-		wg.Go(func() { regIndex = Register(s, WithField[planObj]("by_seq", "Seq")) })
-		wg.Go(func() { regType = Register(s, WithType[acctObj]("acct"), WithField[acctObj]("by_rank", "Rank")) })
+		wg.Go(func() { _, regIndex = Register(s, WithField[planObj]("by_seq", "Seq")) })
+		wg.Go(func() { _, regType = Register(s, WithType[acctObj]("acct"), WithField[acctObj]("by_rank", "Rank")) })
 		wg.Wait()
 		if regIndex != nil || regType != nil {
 			t.Fatalf("Register index = %v, Register type = %v", regIndex, regType)
@@ -168,8 +169,8 @@ func TestRegisterRacesOperations(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		var regIndex, regType error
-		wg.Go(func() { regIndex = Register(s, WithField[planObj]("by_seq", "Seq")) })
-		wg.Go(func() { regType = Register(s, WithType[acctObj]("acct"), WithField[acctObj]("by_rank", "Rank")) })
+		wg.Go(func() { _, regIndex = Register(s, WithField[planObj]("by_seq", "Seq")) })
+		wg.Go(func() { _, regType = Register(s, WithType[acctObj]("acct"), WithField[acctObj]("by_rank", "Rank")) })
 		wg.Go(func() {
 			setObj(t, db, s, "k", &planObj{CreatedAt: time.Unix(1, 0), Seq: 1, Name: "n"})
 		})
@@ -208,4 +209,83 @@ func TestOptionAppliedDirectlyFails(t *testing.T) {
 	if s.reg.Load().byTID["acct"] != nil || s.reg.Load().plans[reflect.TypeFor[planObj]()].globals["by_seq"] != nil {
 		t.Error("an option applied directly changed the registry")
 	}
+}
+
+// TestRegisterReportsIndexChanged checks Register reports an index added to a
+// type that was already registered, and nothing else.
+func TestRegisterReportsIndexChanged(t *testing.T) {
+	cases := []struct {
+		name string
+		opts []Option
+		want bool
+	}{
+		{"nothing", nil, false},
+		{"new type", []Option{WithType[acctObj]("acct")}, false},
+		{"new type with an index", []Option{WithType[acctObj]("acct"), WithField[acctObj]("by_rank", "Rank")}, false},
+		{"index on an existing type", []Option{WithField[planObj]("by_seq", "Seq")}, true},
+		{"composite index on an existing type", []Option{WithIndex[planObj]("by_name_seq", nil, "Name", "Seq")}, true},
+		{"new type and an index on an existing type", []Option{WithType[acctObj]("acct"), WithField[planObj]("by_seq", "Seq")}, true},
+		{"failed batch", []Option{WithField[planObj]("by_seq", "Seq"), WithField[planObj]("ix", "Nope")}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, err := New("app", WithType[planObj]("obj"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := Register(s, c.opts...); got != c.want {
+				t.Errorf("Register indexChanged = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// pausingReadWriter pauses the transaction at its first Get, until resume is
+// closed, after reporting that on paused. In a Set the first Get is the read of
+// the old manifest, which comes after Set has picked its index plan.
+type pausingReadWriter struct {
+	kv.ReadWriter
+	once           *sync.Once
+	paused, resume chan struct{}
+}
+
+func (p pausingReadWriter) Get(ctx context.Context, key string) (io.Reader, error) {
+	p.once.Do(func() {
+		close(p.paused)
+		<-p.resume
+	})
+	return p.ReadWriter.Get(ctx, key)
+}
+
+// TestSetRacingRegisterAndReindex runs a Set that picks its index plan before a
+// Register adds an index, and finishes after a Reindex of the type completed.
+// The Reindex cannot see the Set's object, so the Set itself must notice the
+// newer registry and write the new index too.
+func TestSetRacingRegisterAndReindex(t *testing.T) {
+	db := newTestDB()
+	s, err := New("app", WithType[planObj]("obj"), WithField[planObj]("by_name", "Name"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		withRW(t, db, func(ctx context.Context, rw kv.ReadWriter) error {
+			prw := pausingReadWriter{ReadWriter: rw, once: new(sync.Once), paused: paused, resume: resume}
+			return Set(ctx, s, prw, "k", &planObj{CreatedAt: time.Unix(1, 0), Seq: 7, Name: "n"})
+		})
+	})
+	<-paused
+	changed, err := Register(s, WithField[planObj]("by_seq", "Seq"))
+	if err != nil || !changed {
+		t.Fatalf("Register = %v, %v; want true, nil", changed, err)
+	}
+	reindex(t, db, s, "obj")
+	close(resume)
+	wg.Wait()
+
+	if got, err := collectAscByField[planObj, int64](t, db, s, "Seq", nil, nil); err != nil || !equalSlice(got, []string{"k"}) {
+		t.Errorf("by_seq = %v, %v; want [k]", got, err)
+	}
+	checkConsistency[planObj](t, s, db)
 }

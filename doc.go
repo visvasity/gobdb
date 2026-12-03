@@ -20,7 +20,8 @@
 // Registrations are passed to [New], and more may be added with [Register] so
 // that independent packages can each contribute their own to one shared Store.
 // Register may run at any time, even concurrently with other operations, but an
-// index registered after objects were written needs a [Reindex] to cover them.
+// index registered after objects were written needs a [Reindex] to cover them;
+// Register reports when it added an index to an already registered type.
 //
 // # Two planes
 //

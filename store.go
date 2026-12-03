@@ -5,6 +5,7 @@ package gobdb
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"sort"
 	"strings"
@@ -17,8 +18,14 @@ import (
 // not registered with WithType (SPEC §3.2, §7.2). Every stored type must be
 // registered, so its on-disk namespace is a caller-assigned stable id.
 func (s *Store) planOf(t reflect.Type) (*typePlan, error) {
-	tp := s.reg.Load().plans[t]
+	return s.planIn(s.reg.Load(), t)
+}
+
+// planIn is planOf against a given registry snapshot.
+func (s *Store) planIn(reg *registry, t reflect.Type) (*typePlan, error) {
+	tp := reg.plans[t]
 	if tp == nil {
+		slog.Error("gobdb: operation on an unregistered type", "keyspace", s.keyspace, "type", typeString(t))
 		return nil, fmt.Errorf("%w: %s (register it with WithType)", ErrUnregisteredType, typeString(t))
 	}
 	return tp, nil
@@ -108,20 +115,34 @@ func Set[T any](ctx context.Context, s *Store, rw kv.ReadWriter, key string, val
 	if value == nil {
 		return fmt.Errorf("gobdb: nil value for key %q", key)
 	}
-	tp, err := s.planOf(reflect.TypeFor[T]())
-	if err != nil {
-		return err
-	}
-	tid := tp.tid
+	for {
+		reg := s.reg.Load()
+		tp, err := s.planIn(reg, reflect.TypeFor[T]())
+		if err != nil {
+			return err
+		}
+		tid := tp.tid
 
-	// Write the primary, then reconcile its index entries and manifest. Within one
-	// transaction the write order is immaterial; reconcile reads the old manifest
-	// (never the old object) to drive stale-link removal.
-	entries := s.computeEntries(tp, reflect.ValueOf(value).Elem())
-	if err := kvutil.SetGob(ctx, rw, s.primaryKey(tid, key), value); err != nil {
-		return fmt.Errorf("gobdb: write primary: %w", err)
+		// Write the primary, then reconcile its index entries and manifest. Within
+		// one transaction the write order is immaterial; reconcile reads the old
+		// manifest (never the old object) to drive stale-link removal.
+		entries := s.computeEntries(tp, reflect.ValueOf(value).Elem())
+		if err := kvutil.SetGob(ctx, rw, s.primaryKey(tid, key), value); err != nil {
+			return fmt.Errorf("gobdb: write primary: %w", err)
+		}
+		if err := s.reconcile(ctx, rw, tid, key, entries); err != nil {
+			return err
+		}
+		// A Register that added an index while this Set ran may be followed by a
+		// Reindex that has already reconciled this object, so writing it with the
+		// older index set would leave it missing from the new index for good. Redo
+		// the write with the newer registry instead; reconcile makes the second
+		// pass correct over the first.
+		if s.reg.Load() == reg {
+			return nil
+		}
+		slog.Warn("gobdb: registry changed during Set; redoing its writes with the newer one", "keyspace", s.keyspace, "type", typeString(tp.rtype), "key", key)
 	}
-	return s.reconcile(ctx, rw, tid, key, entries)
 }
 
 // reconcile brings one object's index entries and manifest to match entries (the

@@ -318,6 +318,11 @@ after `New` (SPEC §7.1.1).
   `Register` won the race. Options write only to the Store's `building`
   registry, which only New and Register's private Store have, so an option
   applied to a live Store directly fails instead of racing.
+- `Register` returns `indexChanged`: whether some type registered before the
+  call has more indexes after it (`typePlan.numIndexes`; registration only adds).
+- `Set` loads the registry, does its writes, and loads it again; if it changed,
+  it redoes the writes with the newer registry in the same transaction, so a
+  `Reindex` that follows a `Register` cannot miss an object a racing `Set` wrote.
 
 **Tests (`register_test.go`):** `Register` adds a type and adds an index to an
 existing type, both usable like `New`'s; it rejects what `New` rejects, including
@@ -325,7 +330,9 @@ clashes with earlier registrations; a failing batch leaves nothing behind; an
 index registered after objects were written covers them after `Reindex`; and
 concurrent `Register` calls lose nothing; `Register` runs cleanly alongside
 `Set`, `Get`, scans and `CheckIndexes` under `-race`; and an option applied to a
-Store directly fails.
+Store directly fails; `indexChanged` is true only for an index added to an
+existing type; and a `Set` paused across a `Register` and a full `Reindex` still
+writes the new index (it fails without the recheck).
 
 **Gate:** the suite stays green under `-race`.
 
