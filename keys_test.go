@@ -13,7 +13,7 @@ import (
 
 // tidOf returns the stable type id for a test type registered under s.
 func tidOf[T any](s *Store) string {
-	return s.plans[reflect.TypeFor[T]()].tid
+	return s.reg.Load().plans[reflect.TypeFor[T]()].tid
 }
 
 // keyStore builds a Store over planObj with a stable type id and one global and

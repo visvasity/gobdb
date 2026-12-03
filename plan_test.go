@@ -39,7 +39,7 @@ func TestNewBuildsPlan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	tp, ok := s.plans[reflect.TypeFor[planObj]()]
+	tp, ok := s.reg.Load().plans[reflect.TypeFor[planObj]()]
 	if !ok {
 		t.Fatal("plan for planObj not registered")
 	}
@@ -49,7 +49,7 @@ func TestNewBuildsPlan(t *testing.T) {
 	if tp.goType != typeName(reflect.TypeFor[planObj]()) {
 		t.Errorf("goType = %q", tp.goType)
 	}
-	if s.byTID["obj"] != tp {
+	if s.reg.Load().byTID["obj"] != tp {
 		t.Errorf("byTID[obj] does not resolve to the plan")
 	}
 	if len(tp.globals) != 2 {
@@ -108,7 +108,7 @@ func TestEncodeFieldValue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tp := s.plans[reflect.TypeFor[planObj]()]
+	tp := s.reg.Load().plans[reflect.TypeFor[planObj]()]
 	obj := planObj{AccountID: "acct", CreatedAt: time.Unix(5, 0), Seq: -3, Count: 7, Name: "n"}
 	v := reflect.ValueOf(obj)
 
@@ -290,7 +290,7 @@ func TestGlobalAndScopedSameFieldCoexist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	tp := s.plans[reflect.TypeFor[planObj]()]
+	tp := s.reg.Load().plans[reflect.TypeFor[planObj]()]
 	if tp.globals["by_created"] == nil {
 		t.Error("global by_created missing")
 	}

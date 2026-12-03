@@ -1,8 +1,8 @@
 // Copyright (c) 2026 Visvasity LLC
 
 // This file defines the public configuration surface: the Store, its
-// construction via New and the WithType/WithField/WithScopedField
-// options, the sentinel errors, and the persisted-metadata types used by the
+// construction via New, later registration via Register, the With… options,
+// the sentinel errors, and the persisted-metadata types used by the
 // maintenance plane. The reflection-driven index plan lives in plan.go and the
 // order-preserving encodings live in encode.go. The package overview is in
 // doc.go.
@@ -12,8 +12,10 @@ package gobdb
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"strings"
+	"sync/atomic"
 )
 
 // Sentinel errors, comparable with errors.Is. A missing object is reported as
@@ -33,13 +35,26 @@ var (
 
 // Store is configuration only: a single keyspace plus the reflection-derived
 // index registry. It performs no I/O and owns no transactions; storage flows in
-// per call. A Store is safe for concurrent use once constructed (SPEC §2, §8).
+// per call. A Store is safe for concurrent use, including Register running
+// concurrently with other operations.
 type Store struct {
 	// keyspace is the exclusive key prefix under which all records live, with any
 	// trailing "/" trimmed (SPEC §4).
 	keyspace string
-	// plans holds the per-type index plan, keyed by the reflect.Type of T. It is
-	// populated entirely by New and never mutated afterward.
+	// reg points to the current registry. A registry is never modified once it is
+	// stored here: Register builds a new one and swaps it in. So an operation
+	// reads the registry with a single atomic load, and sees one consistent
+	// snapshot for as long as it holds on to it.
+	reg atomic.Pointer[registry]
+	// building is the registry under construction that options add to. It is set
+	// only on a Store that New or Register has not yet made visible to anyone, so
+	// it needs no synchronization.
+	building *registry
+}
+
+// registry holds the registered types and their index plans.
+type registry struct {
+	// plans holds the per-type index plan, keyed by the reflect.Type of T.
 	plans map[reflect.Type]*typePlan
 	// byTID indexes the same plans by their stable type id, for lookups by the
 	// type id string carried in IndexChange.TypeID and taken by the maintenance
@@ -47,8 +62,31 @@ type Store struct {
 	byTID map[string]*typePlan
 }
 
+// newRegistry returns an empty registry.
+func newRegistry() *registry {
+	return &registry{
+		plans: make(map[reflect.Type]*typePlan),
+		byTID: make(map[string]*typePlan),
+	}
+}
+
+// clone returns a copy of r that can gain types and indexes without affecting r.
+func (r *registry) clone() *registry {
+	c := &registry{
+		plans: make(map[reflect.Type]*typePlan, len(r.plans)),
+		byTID: make(map[string]*typePlan, len(r.byTID)),
+	}
+	for _, tp := range r.plans {
+		tc := tp.clone()
+		c.plans[tc.rtype] = tc
+		c.byTID[tc.tid] = tc
+	}
+	return c
+}
+
 // Option configures a Store at construction. An Option that reports an error
-// makes New return that error (SPEC §7.1, §8).
+// makes New return that error (SPEC §7.1, §8). Options take effect only through
+// New or Register; one applied to a Store directly fails.
 type Option func(*Store) error
 
 // New builds a Store under the single keyspace (an exclusive key prefix; any
@@ -67,15 +105,48 @@ func New(keyspace string, opts ...Option) (*Store, error) {
 	}
 	s := &Store{
 		keyspace: strings.TrimSuffix(keyspace, "/"),
-		plans:    make(map[reflect.Type]*typePlan),
-		byTID:    make(map[string]*typePlan),
+		building: newRegistry(),
 	}
 	for _, o := range opts {
 		if err := o(s); err != nil {
 			return nil, fmt.Errorf("gobdb: %w", err)
 		}
 	}
+	s.reg.Store(s.building)
+	s.building = nil
 	return s, nil
+}
+
+// Register adds types and indexes to a Store built earlier by New, taking the
+// same options as New, so that independent packages can each contribute their
+// own registrations to one shared Store. A type registered by New or by an
+// earlier Register may be given further indexes; everything that is an error in
+// New (a duplicate id, an unknown field, …) is an error here too.
+//
+// Register is all-or-nothing: on error none of opts takes effect.
+//
+// Register may be called at any time, concurrently with other operations. One
+// already running keeps using the registry it started with. Objects written
+// before an index is registered have no entries in it, so scans of that index
+// miss them until Reindex reconciles the type.
+func Register(s *Store, opts ...Option) error {
+	for {
+		// Apply the options to a private copy of the current registry and adopt it
+		// only if every one succeeds, so a failing option cannot leave half a batch
+		// behind. If another Register swapped in a registry meanwhile, start over
+		// from that one rather than lose its registrations.
+		cur := s.reg.Load()
+		scratch := &Store{keyspace: s.keyspace, building: cur.clone()}
+		for _, o := range opts {
+			if err := o(scratch); err != nil {
+				slog.Warn("gobdb: Register rejected the whole batch because of a bad registration", "keyspace", s.keyspace, "err", err)
+				return fmt.Errorf("gobdb: %w", err)
+			}
+		}
+		if s.reg.CompareAndSwap(cur, scratch.building) {
+			return nil
+		}
+	}
 }
 
 // WithType registers the Go type T under the stable type id typeID, the on-disk

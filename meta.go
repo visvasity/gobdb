@@ -135,7 +135,7 @@ func SyncIndexes(ctx context.Context, s *Store, db kv.Database, typeID string) e
 // planByTypeID returns the plan with the given stable type id, or nil if no such
 // type is registered.
 func (s *Store) planByTypeID(typeID string) *typePlan {
-	return s.byTID[typeID]
+	return s.reg.Load().byTID[typeID]
 }
 
 // syncOne writes one type's baseline descriptor.
@@ -158,8 +158,11 @@ func CheckIndexes(ctx context.Context, s *Store, db kv.Database) ([]IndexChange,
 	}
 
 	var changes []IndexChange
-	registered := make(map[string]bool, len(s.plans))
-	for _, tp := range s.plans {
+	// Load the registry once, so a concurrent Register cannot make the report mix
+	// two snapshots.
+	reg := s.reg.Load()
+	registered := make(map[string]bool, len(reg.plans))
+	for _, tp := range reg.plans {
 		registered[tp.tid] = true
 		changes = append(changes, diffDescriptors(tp.tid, stored[tp.tid], s.buildDescriptor(tp))...)
 	}

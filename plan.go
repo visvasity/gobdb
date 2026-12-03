@@ -3,7 +3,10 @@
 package gobdb
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"reflect"
 	"time"
 )
@@ -68,8 +71,8 @@ type compositeIndex struct {
 // on-disk id, its Go name (diagnostic), and the resolved indexes. Global and
 // scoped indexes are keyed by stable id and also by source field(s) so scans can
 // address them by field name (SPEC §7.5, §7.6); composite indexes are keyed by
-// stable name and addressed by name (SPEC §7.9). It is built by New and never
-// mutated afterward (SPEC §7.1).
+// stable name and addressed by name. It is built by New or Register and never
+// mutated once its registry is in use: Register extends a clone.
 type typePlan struct {
 	rtype      reflect.Type
 	goType     string // Go fully-qualified name (PkgPath + "." + Name), diagnostic
@@ -83,6 +86,19 @@ type typePlan struct {
 	// that these keys are unique, so a field name names exactly one index.
 	globalByField map[string]*globalIndex
 	scopedByPair  map[[2]string]*scopedIndex
+}
+
+// clone returns a copy of tp that can gain indexes without affecting tp. The
+// resolved indexes themselves are never modified after they are built, so the
+// copy shares them.
+func (tp *typePlan) clone() *typePlan {
+	c := *tp
+	c.globals = maps.Clone(tp.globals)
+	c.scopeds = maps.Clone(tp.scopeds)
+	c.composites = maps.Clone(tp.composites)
+	c.globalByField = maps.Clone(tp.globalByField)
+	c.scopedByPair = maps.Clone(tp.scopedByPair)
+	return &c
 }
 
 // hasIndexID reports whether id is already used by any index (global, scoped, or
@@ -144,20 +160,30 @@ func validateID(kind, id string) error {
 	return nil
 }
 
+// errNotBuilding reports an option applied to a Store directly rather than
+// passed to New or Register. Such a Store's registry may already be in use, so it
+// must not be changed in place.
+var errNotBuilding = errors.New("options take effect only through New or Register")
+
 // registerType registers t under the stable type id typeID (SPEC §7.1). It fails
 // if t is not a struct, typeID is not key-safe, t is already registered, or
 // typeID is already used by a different type.
 func (s *Store) registerType(t reflect.Type, typeID string) (*typePlan, error) {
+	r := s.building
+	if r == nil {
+		slog.Warn("gobdb: type registration applied to a store directly", "keyspace", s.keyspace, "type", typeString(t), "err", errNotBuilding)
+		return nil, errNotBuilding
+	}
 	if t.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("type %s is not a struct", typeString(t))
 	}
 	if err := validateID("type", typeID); err != nil {
 		return nil, err
 	}
-	if _, ok := s.plans[t]; ok {
+	if _, ok := r.plans[t]; ok {
 		return nil, fmt.Errorf("type %s is already registered", typeString(t))
 	}
-	if other, ok := s.byTID[typeID]; ok {
+	if other, ok := r.byTID[typeID]; ok {
 		return nil, fmt.Errorf("type id %q is already used by %s", typeID, other.goType)
 	}
 	tp := &typePlan{
@@ -170,15 +196,19 @@ func (s *Store) registerType(t reflect.Type, typeID string) (*typePlan, error) {
 		globalByField: make(map[string]*globalIndex),
 		scopedByPair:  make(map[[2]string]*scopedIndex),
 	}
-	s.plans[t] = tp
-	s.byTID[typeID] = tp
+	r.plans[t] = tp
+	r.byTID[typeID] = tp
 	return tp, nil
 }
 
 // registeredPlan returns the plan for t, or an error if t was not registered with
 // WithType (indexes require an explicit stable type id, SPEC §7.1).
 func (s *Store) registeredPlan(t reflect.Type) (*typePlan, error) {
-	tp, ok := s.plans[t]
+	if s.building == nil {
+		slog.Warn("gobdb: index registration applied to a store directly", "keyspace", s.keyspace, "type", typeString(t), "err", errNotBuilding)
+		return nil, errNotBuilding
+	}
+	tp, ok := s.building.plans[t]
 	if !ok {
 		return nil, fmt.Errorf("type %s must be registered with WithType before indexing it", typeString(t))
 	}

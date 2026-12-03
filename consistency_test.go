@@ -46,7 +46,7 @@ func checkConsistency[T any](t *testing.T, s *Store, db kv.Database) {
 //  3. No manifest exists without its primary.
 func consistencyProblems[T any](t *testing.T, s *Store, db kv.Database) []string {
 	t.Helper()
-	tp := s.plans[reflect.TypeFor[T]()]
+	tp := s.reg.Load().plans[reflect.TypeFor[T]()]
 	if tp == nil {
 		t.Fatalf("consistencyProblems: type %s not registered", reflect.TypeFor[T]())
 	}

@@ -21,7 +21,7 @@ early and everything else builds on it. **Pagination is deferred** (SPEC §12).
 ```
 gobdb/
   doc.go        // package documentation (SPEC in prose)
-  gobdb.go     // Store, New, Option, WithType, WithField/WithSliceField,
+  gobdb.go     // Store, New, Register, Option, WithType, WithField/WithSliceField,
                 //   WithScopedField/WithScopedSliceField, WithIndex (composite),
                 //   IndexDescriptor/IndexDesc/IndexChange/IndexChangeKind, errors
   plan.go       // reflection: per-type index plan, field validation & extraction (incl. slice/[]byte), stable-id validation
@@ -301,6 +301,33 @@ scope, slice composite field, `[]byte` under a scalar method) makes `New` error.
 **Gate:** multi-value equality/range/scoped scans correct (with documented duplicate
 keys), dedup and empty-slice handling correct, drift detection distinguishes
 scalar from slice, and the full suite stays green under `-race`.
+
+### Phase 10 — `Register`
+
+Lets independent packages add their own types and indexes to a shared Store
+after `New` (SPEC §7.1.1).
+
+**Build:**
+- `gobdb.go`: `Register(s, opts...)` applies the options to a private copy of
+  the registry (`typePlan.clone`) and adopts it only if all succeed, so a batch
+  is all-or-nothing.
+- The registry (the `plans` and `byTID` maps) lives in a private `registry`
+  struct behind an `atomic.Pointer` in the Store, and is never modified once
+  stored there. Operations read it with one atomic load; `Register` swaps in its
+  copy with `CompareAndSwap`, starting over from the newer registry if another
+  `Register` won the race. Options write only to the Store's `building`
+  registry, which only New and Register's private Store have, so an option
+  applied to a live Store directly fails instead of racing.
+
+**Tests (`register_test.go`):** `Register` adds a type and adds an index to an
+existing type, both usable like `New`'s; it rejects what `New` rejects, including
+clashes with earlier registrations; a failing batch leaves nothing behind; an
+index registered after objects were written covers them after `Reindex`; and
+concurrent `Register` calls lose nothing; `Register` runs cleanly alongside
+`Set`, `Get`, scans and `CheckIndexes` under `-race`; and an option applied to a
+Store directly fails.
+
+**Gate:** the suite stays green under `-race`.
 
 ---
 

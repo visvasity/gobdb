@@ -15,10 +15,9 @@ import (
 
 // planOf resolves the index plan for t, or reports ErrUnregisteredType if t was
 // not registered with WithType (SPEC §3.2, §7.2). Every stored type must be
-// registered, so its on-disk namespace is a caller-assigned stable id. The plans
-// map is written only by New, so this read is safe for concurrent use.
+// registered, so its on-disk namespace is a caller-assigned stable id.
 func (s *Store) planOf(t reflect.Type) (*typePlan, error) {
-	tp := s.plans[t]
+	tp := s.reg.Load().plans[t]
 	if tp == nil {
 		return nil, fmt.Errorf("%w: %s (register it with WithType)", ErrUnregisteredType, typeString(t))
 	}
